@@ -46,16 +46,21 @@ impl ServiceError {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let (args, _stream_redirect) = cli::resolve_or_exit();
-    match run(args).await {
+    let prepared = match cli::prepare() {
+        Ok(prepared) => prepared,
+        Err(exit) => return exit,
+    };
+    // `prepared` holds the output redirect open for the life of the service.
+    match run(prepared.command).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => cli::emit_domain_error(error.code, error.message, error.hint),
     }
 }
 
 async fn run(args: cli::Args) -> Result<(), ServiceError> {
-    // Install ring as the default crypto provider for rustls.
-    if rustls::crypto::ring::default_provider()
+    // Install aws-lc-rs (with post-quantum key exchange) as the default crypto
+    // provider for rustls.
+    if rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .is_err()
     {
@@ -805,7 +810,7 @@ fn log_startup_config(raw_config: serde_json::Value, config_path: &str, log_form
     };
     let stdout = std::io::stdout();
     let mut emitter =
-        agent_first_data::CliEmitter::new(stdout.lock(), format).with_strict_protocol();
+        agent_first_data::CliEmitter::stream(stdout.lock(), format).with_strict_protocol();
     let _ = emitter.emit(event);
 }
 

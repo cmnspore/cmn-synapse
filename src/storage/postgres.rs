@@ -6,7 +6,6 @@ use super::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use sqlx::FromRow;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -34,7 +33,7 @@ struct DbTlsCert {
     domains: String, // needed by FromRow mapping from SELECT
     cert_pem: String,
     key_pem_secret: String,
-    expires_at: DateTime<Utc>,
+    expires_at_epoch_s: i64,
     self_signed: bool,
 }
 
@@ -722,7 +721,7 @@ impl Storage for PostgresStorage {
         domains: &[String],
         cert_pem: &str,
         key_pem: &str,
-        expires_at: DateTime<Utc>,
+        expires_at: jiff::Timestamp,
         self_signed: bool,
     ) -> Result<()> {
         let mut sorted_domains = domains.to_vec();
@@ -731,7 +730,7 @@ impl Storage for PostgresStorage {
 
         sqlx::query(
             r#"INSERT INTO tls_certs (domains, cert_pem, key_pem_secret, expires_at, self_signed)
-               VALUES ($1, $2, $3, $4, $5)
+               VALUES ($1, $2, $3, to_timestamp($4::bigint), $5)
                ON CONFLICT (domains) DO UPDATE SET
                    cert_pem = EXCLUDED.cert_pem,
                    key_pem_secret = EXCLUDED.key_pem_secret,
@@ -742,7 +741,7 @@ impl Storage for PostgresStorage {
         .bind(&domains_key)
         .bind(cert_pem)
         .bind(key_pem)
-        .bind(expires_at)
+        .bind(expires_at.as_second())
         .bind(self_signed)
         .execute(&self.pool)
         .await?;
@@ -756,17 +755,21 @@ impl Storage for PostgresStorage {
         let domains_key = sorted_domains.join(",");
 
         let result: Option<DbTlsCert> =
-            sqlx::query_as("SELECT domains, cert_pem, key_pem_secret, expires_at, self_signed FROM tls_certs WHERE domains = $1")
+            sqlx::query_as("SELECT domains, cert_pem, key_pem_secret, EXTRACT(EPOCH FROM expires_at)::bigint AS expires_at_epoch_s, self_signed FROM tls_certs WHERE domains = $1")
                 .bind(&domains_key)
                 .fetch_optional(&self.pool)
                 .await?;
 
-        Ok(result.map(|r| TlsCert {
-            cert_pem: r.cert_pem,
-            key_pem_secret: r.key_pem_secret,
-            expires_at: r.expires_at,
-            self_signed: r.self_signed,
-        }))
+        result
+            .map(|r| {
+                Ok(TlsCert {
+                    cert_pem: r.cert_pem,
+                    key_pem_secret: r.key_pem_secret,
+                    expires_at: jiff::Timestamp::from_second(r.expires_at_epoch_s)?,
+                    self_signed: r.self_signed,
+                })
+            })
+            .transpose()
     }
 
     async fn get_mycelium_hash(&self, domain: &str) -> Result<Option<String>> {

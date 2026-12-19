@@ -1,6 +1,6 @@
 [package]
 name = "cmn-synapse"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "The reference CMN indexer — ingests signed manifests, indexes spores and myceliums, serves discovery queries, and syncs across instances via Nostr."
 license = "MIT"
@@ -29,7 +29,7 @@ ruvector = ["dep:ruvector-core"]
 cmn-substrate = { version = "0.5", features = ["client-safe-dns"] }
 
 # Agent-First Data tracing
-agent-first-data = "0.37.0"
+agent-first-data = "0.43.0"
 
 # async runtime
 tokio = { version = "1.54", features = ["full"] }
@@ -40,13 +40,13 @@ tower = { version = "0.5", features = ["limit"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 
 # database
-sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "chrono"], optional = true }
-redb = { version = "4.5", optional = true }
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"], optional = true }
+redb = { version = "5.0", optional = true }
 
 # serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-serde_jcs = "0.2"
+serde_jcs = "1.0"
 
 # config
 config = "0.15"
@@ -63,16 +63,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # tls
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tokio-rustls = "0.26"
-rustls-pki-types = { version = "1.15", features = ["std"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
 
 # acme (let's encrypt)
-tokio-rustls-acme = { version = "0.9", features = ["axum"] }
-# Keep in step with tokio-rustls-acme: 0.9.1 requires axum-server ^0.8, and two
+tokio-rustls-acme = { version = "0.11", features = ["axum"] }
+# Keep in step with tokio-rustls-acme: 0.11 requires axum-server ^0.9, and two
 # axum-server versions make its AxumAcceptor fail the Accept bound. Raise both
-# together once tokio-rustls-acme supports axum-server 0.9.
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+# together when tokio-rustls-acme moves to a newer axum-server.
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 futures = "0.3"
 rcgen = "0.14"
 x509-parser = "0.18"
@@ -88,8 +88,8 @@ base64 = "0.23"
 
 # utils
 anyhow = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
+jiff = "1.1"
 
 [dev-dependencies]
 tempfile = "3.27"

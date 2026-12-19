@@ -460,7 +460,7 @@ async fn test_tls_cert_storage() {
     let storage = create_test_storage();
 
     let domains = vec!["example.com".to_string(), "test.com".to_string()];
-    let expires_at = chrono::Utc::now() + chrono::Duration::days(90);
+    let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 90);
 
     storage
         .save_cert(&domains, "cert_pem_data", "key_pem_data", expires_at, false)

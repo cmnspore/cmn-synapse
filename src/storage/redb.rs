@@ -6,7 +6,6 @@ use super::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::path::Path;
 use std::sync::Arc;
@@ -624,16 +623,16 @@ impl Storage for RedbStorage {
             record.last_error = Some(error.to_string());
 
             // Calculate next retry time (exponential backoff)
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let next_retry = match record.retry_count {
-                1 => now + chrono::Duration::minutes(1),
-                2 => now + chrono::Duration::minutes(5),
-                3 => now + chrono::Duration::minutes(15),
-                4 => now + chrono::Duration::hours(1),
-                5 => now + chrono::Duration::hours(6),
-                _ => now + chrono::Duration::hours(24), // Permanent daily retry
+                1 => now + jiff::SignedDuration::from_mins(1),
+                2 => now + jiff::SignedDuration::from_mins(5),
+                3 => now + jiff::SignedDuration::from_mins(15),
+                4 => now + jiff::SignedDuration::from_hours(1),
+                5 => now + jiff::SignedDuration::from_hours(6),
+                _ => now + jiff::SignedDuration::from_hours(24), // Permanent daily retry
             };
-            record.next_retry_at_epoch_s = Some(next_retry.timestamp());
+            record.next_retry_at_epoch_s = Some(next_retry.as_second());
 
             let record_bytes = serde_json::to_vec(&record)?;
             table.insert(domain, record_bytes.as_slice())?;
@@ -663,7 +662,7 @@ impl Storage for RedbStorage {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(MYCELIA)?;
 
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let mut domains = Vec::new();
         let iter = table.iter()?;
         for entry in iter {
@@ -729,7 +728,7 @@ impl Storage for RedbStorage {
         domains: &[String],
         cert_pem: &str,
         key_pem: &str,
-        expires_at: DateTime<Utc>,
+        expires_at: jiff::Timestamp,
         self_signed: bool,
     ) -> Result<()> {
         let mut sorted_domains = domains.to_vec();
@@ -740,7 +739,7 @@ impl Storage for RedbStorage {
             domains: domains_key.clone(),
             cert_pem: cert_pem.to_string(),
             key_pem_secret: key_pem.to_string(),
-            expires_at_epoch_s: expires_at.timestamp(),
+            expires_at_epoch_s: expires_at.as_second(),
             self_signed,
         };
 
@@ -769,8 +768,8 @@ impl Storage for RedbStorage {
                 Ok(Some(TlsCert {
                     cert_pem: cert.cert_pem,
                     key_pem_secret: cert.key_pem_secret,
-                    expires_at: DateTime::from_timestamp(cert.expires_at_epoch_s, 0)
-                        .unwrap_or_else(Utc::now),
+                    expires_at: jiff::Timestamp::from_second(cert.expires_at_epoch_s)
+                        .unwrap_or_else(|_| jiff::Timestamp::now()),
                     self_signed: cert.self_signed,
                 }))
             }

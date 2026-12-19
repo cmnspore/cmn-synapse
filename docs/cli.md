@@ -47,6 +47,10 @@ synapse [--config <PATH>] --rebuild-search
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+#### Shared defaults
+
+If omitted, `--config` = `config.yml`.
+
 Arguments across every shape above:
 
 | Argument | Meaning |

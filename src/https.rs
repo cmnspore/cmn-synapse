@@ -6,7 +6,6 @@
 
 use crate::config::AcmeConfig;
 use crate::storage::{Storage, StorageBackend};
-use chrono::{Duration, Utc};
 use rcgen::generate_simple_self_signed;
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -14,6 +13,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
+
+/// The process-wide rustls crypto provider installed at startup.
+fn default_crypto_provider()
+-> Result<Arc<rustls::crypto::CryptoProvider>, Box<dyn std::error::Error + Send + Sync>> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| "no rustls crypto provider is installed".into())
+}
 
 /// Generate a self-signed certificate for development
 pub fn generate_self_signed(domains: &[String]) -> Result<(String, String), rcgen::Error> {
@@ -35,7 +42,7 @@ pub async fn load_or_create_cert<S: Storage>(
         if !cert.needs_renewal(0) {
             info!(
                 domains = %domains.join(","),
-                expires_at_rfc3339 = %cert.expires_at.to_rfc3339(),
+                expires_at_rfc3339 = %cert.expires_at.to_string(),
                 self_signed = cert.self_signed,
                 "Using existing certificate from storage"
             );
@@ -51,7 +58,8 @@ pub async fn load_or_create_cert<S: Storage>(
 
     if debug {
         let (cert_pem, key_pem) = generate_self_signed(domains)?;
-        let expires_at = Utc::now() + Duration::days(self_signed_validity_days);
+        let expires_at = jiff::Timestamp::now()
+            + jiff::SignedDuration::from_hours(24 * self_signed_validity_days);
 
         storage
             .save_cert(domains, &cert_pem, &key_pem, expires_at, true)
@@ -59,7 +67,7 @@ pub async fn load_or_create_cert<S: Storage>(
 
         info!(
             domains = %domains.join(","),
-            expires_at_rfc3339 = %expires_at.to_rfc3339(),
+            expires_at_rfc3339 = %expires_at.to_string(),
             "Generated and saved self-signed certificate"
         );
 
@@ -96,7 +104,8 @@ pub fn create_rustls_config(
 ) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
     let (certs, key) = parse_pem(cert_pem, key_pem)?;
 
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(default_crypto_provider()?)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
@@ -154,7 +163,7 @@ pub async fn run_server_acme(
         if !cert.needs_renewal(renewal_days) {
             info!(
                 domains = %domains.join(","),
-                expires_at_rfc3339 = %cert.expires_at.to_rfc3339(),
+                expires_at_rfc3339 = %cert.expires_at.to_string(),
                 "Using existing Let's Encrypt certificate from storage"
             );
 
@@ -216,7 +225,8 @@ async fn run_acme_with_storage(
     }
 
     let mut state = acme_config.state();
-    let mut rustls_config = ServerConfig::builder()
+    let mut rustls_config = ServerConfig::builder_with_provider(default_crypto_provider()?)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_cert_resolver(state.resolver());
     rustls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -286,7 +296,7 @@ async fn sync_cert_to_storage(
                 storage
                     .save_cert(domains, &cert_pem, &key_pem, expires_at, false)
                     .await?;
-                info!(domains = %domains.join(","), expires_at_rfc3339 = %expires_at.to_rfc3339(),
+                info!(domains = %domains.join(","), expires_at_rfc3339 = %expires_at.to_string(),
                                               "Saved Let's Encrypt certificate to storage");
                 return Ok(());
             }
@@ -344,14 +354,14 @@ fn extract_cert_and_key(content: &str) -> Option<(String, String)> {
 /// Get certificate expiry date from DER
 fn get_cert_expiry(
     cert_der: &CertificateDer,
-) -> Result<chrono::DateTime<chrono::Utc>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<jiff::Timestamp, Box<dyn std::error::Error + Send + Sync>> {
     use x509_parser::prelude::*;
 
     let (_, cert) = X509Certificate::from_der(cert_der.as_ref())?;
     let not_after = cert.validity().not_after;
     let timestamp = not_after.timestamp();
 
-    Ok(chrono::DateTime::from_timestamp(timestamp, 0).ok_or("Invalid timestamp")?)
+    Ok(jiff::Timestamp::from_second(timestamp)?)
 }
 
 /// Background task to check certificate renewal
@@ -372,7 +382,7 @@ async fn certificate_renewal_loop(
                 if cert.needs_renewal(renewal_days) {
                     info!(
                         domains = %domains.join(","),
-                        expires_at_rfc3339 = %cert.expires_at.to_rfc3339(),
+                        expires_at_rfc3339 = %cert.expires_at.to_string(),
                         "Certificate needs renewal"
                     );
                     warn!("Certificate renewal needed. Restart server to renew.");

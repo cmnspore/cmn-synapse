@@ -132,7 +132,7 @@ pub trait Storage: Send + Sync + Clone {
         domains: &[String],
         cert_pem: &str,
         key_pem: &str,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        expires_at: jiff::Timestamp,
         self_signed: bool,
     ) -> Result<()>;
 
@@ -257,13 +257,14 @@ pub trait Storage: Send + Sync + Clone {
 pub struct TlsCert {
     pub cert_pem: String,
     pub key_pem_secret: String,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: jiff::Timestamp,
     pub self_signed: bool,
 }
 
 impl TlsCert {
     pub fn needs_renewal(&self, days_before: i64) -> bool {
-        let renewal_threshold = chrono::Utc::now() + chrono::Duration::days(days_before);
+        let renewal_threshold =
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * days_before);
         self.expires_at <= renewal_threshold
     }
 }
@@ -395,7 +396,7 @@ impl Storage for StorageBackend {
         domains: &[String],
         cert_pem: &str,
         key_pem: &str,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        expires_at: jiff::Timestamp,
         self_signed: bool,
     ) -> Result<()> {
         match self {
