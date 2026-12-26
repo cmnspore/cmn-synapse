@@ -5,51 +5,51 @@
 //! - Serve API directly with h2c (when HTTPS disabled, e.g., behind Caddy)
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use axum::{
-    Router,
-    body::Body,
-    extract::Request,
-    http::{Response, StatusCode, header},
-};
+use axum::Router;
+use axum::extract::Request;
+use axum::http::uri::Authority;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use tokio::net::TcpListener;
 use tower::Service;
-use tracing::info;
+use tracing::{info, warn};
 
-/// Create HTTP redirect router.
-/// Redirects all requests to HTTPS.
-pub fn create_redirect_router() -> Router {
-    Router::new().fallback(|req: Request| async move {
-        let host = match req.headers().get(header::HOST) {
-            Some(h) => match h.to_str() {
-                Ok(s) => s.split(':').next().unwrap_or(""),
-                Err(_) => {
-                    return Response::builder()
-                        .status(StatusCode::BAD_REQUEST)
-                        .body(Body::from("Invalid Host header"))
-                        .unwrap_or_else(|_| Response::new(Body::from("Bad Request")));
-                }
-            },
-            None => {
-                return Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(Body::from("Missing Host header"))
-                    .unwrap_or_else(|_| Response::new(Body::from("Bad Request")));
-            }
-        };
-
-        let path = req
-            .uri()
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/");
-
-        Response::builder()
-            .status(StatusCode::MOVED_PERMANENTLY)
-            .header(header::LOCATION, format!("https://{}{}", host, path))
-            .body(Body::empty())
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+/// Redirect to HTTPS, but only to the names in the certificate: a `Host` that a
+/// request makes up must not decide where a browser goes.
+pub fn create_redirect_router(domains: &[String]) -> Router {
+    let domains: Arc<[String]> = domains
+        .iter()
+        .map(|domain| domain.to_ascii_lowercase())
+        .collect();
+    Router::new().fallback(move |request: Request| {
+        let response = redirect(&domains, &request)
+            .unwrap_or_else(|| StatusCode::MISDIRECTED_REQUEST.into_response());
+        async move { response }
     })
+}
+
+fn redirect(domains: &[String], request: &Request) -> Option<Response> {
+    // HTTP/2 names the host in the URI.
+    let authority: Authority = match request.headers().get(header::HOST) {
+        Some(host) => host.to_str().ok()?.parse().ok()?,
+        None => request.uri().authority()?.clone(),
+    };
+    let host = authority.host().to_ascii_lowercase();
+    let host = domains.iter().find(|domain| **domain == host)?;
+    let path = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |path_and_query| path_and_query.as_str());
+    let location = HeaderValue::from_str(&format!("https://{host}{path}")).ok()?;
+    Some(
+        (
+            StatusCode::PERMANENT_REDIRECT,
+            [(header::LOCATION, location)],
+        )
+            .into_response(),
+    )
 }
 
 /// Run HTTP server with h2c support.
@@ -57,17 +57,24 @@ pub fn create_redirect_router() -> Router {
 /// Uses hyper's auto connection builder to support both HTTP/1.1 and HTTP/2 (h2c).
 /// This enables HTTP/2 features like WebSocket upgrades when behind a reverse proxy.
 pub async fn run_server(
-    addr: SocketAddr,
+    listener: TcpListener,
     app: Router,
     mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind(addr).await?;
-    info!(listen_addr = %addr, "HTTP server listening (h2c enabled)");
+) -> anyhow::Result<()> {
+    info!(listen_addr = %listener.local_addr()?, "HTTP server listening (h2c enabled)");
 
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (stream, peer_addr) = result?;
+                let (stream, peer_addr) = match result {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Out of file descriptors, or a client that has gone. Both pass.
+                        warn!(error = %error, "Failed to accept a connection");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let app = app.clone();
 
                 tokio::spawn(async move {
@@ -97,4 +104,57 @@ pub async fn run_server(
 
     info!("HTTP server stopped gracefully");
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    async fn location(host: Option<&str>, uri: &str) -> Result<String, StatusCode> {
+        let mut request = Request::builder().uri(uri);
+        if let Some(host) = host {
+            request = request.header(header::HOST, host);
+        }
+        let mut router = create_redirect_router(&["Synapse.example.com".to_owned()]);
+        let response = router
+            .call(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        match response.headers().get(header::LOCATION) {
+            Some(location) => Ok(location.to_str().unwrap().to_owned()),
+            None => Err(response.status()),
+        }
+    }
+
+    #[tokio::test]
+    async fn known_hosts_are_redirected() {
+        let expected = Ok("https://synapse.example.com/synapse/search?q=a".to_owned());
+        for host in [
+            "synapse.example.com",
+            "synapse.example.com:80",
+            "SYNAPSE.example.com",
+        ] {
+            assert_eq!(location(Some(host), "/synapse/search?q=a").await, expected);
+        }
+        let absolute = "http://synapse.example.com/synapse/search?q=a";
+        assert_eq!(location(None, absolute).await, expected);
+    }
+
+    #[tokio::test]
+    async fn other_hosts_are_refused() {
+        for host in [
+            Some("evil.example"),
+            Some("synapse.example.com.evil.example"),
+            Some("synapse.example.com@evil.example"),
+            Some("[2001:db8::1]:80"),
+            Some("[2001"),
+            Some(""),
+            None,
+        ] {
+            let refused = location(host, "/").await;
+            assert_eq!(refused, Err(StatusCode::MISDIRECTED_REQUEST), "{host:?}");
+        }
+    }
 }

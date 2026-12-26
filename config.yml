@@ -1,140 +1,98 @@
-# Synapse Configuration
+# Configuration of a Synapse node for development.
 #
-# The CMN Federated Indexer and Resilience Layer
-#
-# Deployment options:
-# 1. Development: HTTP only (https.enabled=false), h2c support
-# 2. Production standalone: HTTPS with ACME (https.enabled=true)
-# 3. Production with Caddy: HTTP only behind Caddy reverse proxy
+# Unknown keys are refused. Keys that are left out have the values shown as defaults
+# in docs/synapse-deployment.md.
 
-# Debug mode
-# true: verbose logging, self-signed certs allowed
-# false: production settings
+# Verbose logging, and permission to use a self-signed certificate.
 debug: true
 
-# Log output format
-# json: structured JSON logs (recommended for production)
-# plain: human-readable plain text logs
+# json, yaml, or plain
 log_format: "json"
 
-# Service bonds declared by this node (exposed via GET /health)
+# Bonds of the spore that describes this instance, added to GET /health.
 bonds: []
 
-# Storage backend configuration
+# Bearer token of GET /synapse/admin/status. Without it the route answers 503.
+# admin_token_secret: "a long random value"
+
 storage:
-  # Backend: "postgres" or "redb"
+  # redb needs no other service; postgres is for production.
   backend: "redb"
-
-  # PostgreSQL connection URL (required if backend is "postgres")
-  # postgres_url_secret: "postgres://localhost/synapse"
-
-  # Redb file path (required if backend is "redb")
   redb_path: "synapse.db"
+  # postgres_url_secret: "postgres://user:password@localhost/synapse"
 
-# Cache TTL (seconds)
 cache:
-  cmn_ttl_s: 300     # cmn.json (5 minutes)
+  # How long a cmn.json is used before it is fetched again.
+  cmn_ttl_s: 300
 
-# Pulse processing
 pulse:
-  max_clock_skew_s: 300    # Maximum allowed clock skew (5 minutes)
-  max_body_bytes: 1048576  # Maximum request body size (1 MB)
+  # How far ahead of this node's clock documents may be dated.
+  max_clock_skew_s: 300
+  max_taste_clock_skew_s: 60
+  max_body_bytes: 1048576
 
-# Rate limiting
+# 0 means no limit.
 rate_limit:
-  max_concurrent_requests: 50  # 0 = unlimited
+  max_concurrent_requests: 50
+  requests_per_second: 100
 
-# Retry strategy for failed mycelium syncs (exponential backoff)
+# Waiting time between attempts to synchronize a domain.
 retry:
-  base_interval_s: 60      # Initial retry interval
-  max_interval_s: 3600     # Maximum backoff ceiling (1 hour)
-  backoff_multiplier: 2.0  # Multiply interval by this on each failure
+  base_interval_s: 60
+  max_interval_s: 3600
+  backoff_multiplier: 2.0
 
-# HTTP server with h2c support (HTTP/2 cleartext)
-# When https.enabled=false, this serves the API with h2c support
-# When https.enabled=true, this only redirects to HTTPS
+lineage:
+  # Upper bound of the max_depth parameter.
+  max_depth: 50
+
+# Serves the API with HTTP/1.1 and h2c. With https enabled, it only redirects there.
 http:
   enabled: true
-  # Listen address
-  # Development: 0.0.0.0:3000 or [::]:3000
-  # Production behind Caddy: 127.0.0.1:3000
-  address: "0.0.0.0:3000"
+  address: "127.0.0.1:3000"
 
-# HTTPS server (optional)
-# Enable for standalone deployment with automatic certificate management
-# Disable when using Caddy as reverse proxy (Caddy handles TLS)
+# For a node without a reverse proxy.
 https:
   enabled: false
-  # Listen address
-  # Development: 0.0.0.0:3443
-  # Production standalone: [::]:443
-  address: "0.0.0.0:3443"
-
-  # Self-signed certificate validity (days)
-  self_signed_validity_days: 365
-
-  # ACME configuration (Let's Encrypt)
-  acme:
-    # Contact email for Let's Encrypt notifications
-    contact: "admin@example.com"
-    # Certificate mode:
-    # self: auto-generate self-signed (development)
-    # staging: Let's Encrypt staging (testing, rate limits relaxed)
-    # production: Let's Encrypt production (real certificates)
-    mode: "self"
-    # Renew certificates this many days before expiry
-    renewal_before_days: 30
-
-  # Domain names for certificate
-  # Leave empty to use "localhost" (development)
+  address: "[::]:3443"
+  # Names in the certificate, and the only hosts that HTTP redirects to.
+  # Empty means localhost.
   domains: []
-  # Production example:
-  # domains:
-  #   - "synapse.example.com"
+  certificate:
+    # Made by this node; needs debug: true.
+    source: "self_signed"
+    validity_days: 365
+  # Files that something else maintains, read again every hour:
+  # certificate:
+  #   source: "files"
+  #   cert_path: "/etc/ssl/synapse/fullchain.pem"
+  #   key_path: "/etc/ssl/synapse/key.pem"
+  # Ordered and renewed by this node:
+  # certificate:
+  #   source: "acme"
+  #   directory: "production" # or staging, or the https URL of another directory
+  #   contact: "admin@example.com"
 
-# Lineage / ancestry BFS traversal limits
-lineage:
-  max_depth: 50  # Server-side cap on max_depth query parameter
+# Search needs an embedding service. Change the model or dimensions only together
+# with --rebuild-search.
+search:
+  enabled: false
+  index_path: "synapse-search"
+  embedding:
+    provider: "ollama" # or openai, for compatible services
+    base_url: "http://localhost:11434"
+    model: "nomic-embed-text"
+    dimensions: 768
+    timeout_ms: 10000
 
-# Search engine (requires "ruvector" feature + external embedding service)
-# search:
-#   enabled: false
-#   index_path: "synapse-search"
-#   embedding:
-#     provider: "ollama"
-#     url: "http://localhost:11434"
-#     model: "nomic-embed-text"
-#     dimensions: 768
-#   graph:
-#     enabled: false               # In-memory spore evolution graph
-#     rebuild_on_startup: true      # Rebuild from storage on boot
-#     embed_relationships: false    # Embed edge descriptions (costs API calls)
-#     rebuild_batch_size: 100
-
-# Nostr integration (requires "nostr" feature)
-# Synapse can act as both a Nostr client and a CMN-only Nostr relay.
+# A Nostr relay for CMN events at /synapse/nostr.
 nostr:
   enabled: true
-
-  # External Nostr relay URLs to connect to
-  relays:
-    - "wss://relay.damus.io"
-    - "wss://nos.lol"
-
-  # Where to persist the Nostr identity key (secp256k1 nsec).
-  # "storage"       — store in the configured database (default)
-  # "file:<path>"   — store as a plain file (chmod 0600)
-  # Auto-generated on first run if no key exists.
+  # Where the generated identity key is kept: storage, or file:<path>.
   key_store: "storage"
-
-  # Subscribe to external relays for incoming CMN events
-  subscribe: true
-
-  # Forward HTTP pulses to Nostr relays
-  forward_pulse: true
-
-  # Maximum Nostr events kept in memory (oldest evicted first)
   max_events: 10000
-
-  # Maximum WebSocket message size in bytes (256 KB)
   max_ws_message_bytes: 262144
+  # External relays, with what is exchanged with them.
+  relays: []
+  subscribe: false
+  forward_pulse: false

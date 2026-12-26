@@ -27,10 +27,10 @@ jobs:
             target: x86_64-apple-darwin
             archive: tar
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             archive: tar
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             archive: tar
           - os: windows-2025
             target: x86_64-pc-windows-msvc
@@ -61,6 +61,12 @@ jobs:
             target
           key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
 
+      # The static Linux build compiles the C in its dependencies for musl, and
+      # the runner image has no C compiler for that.
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
@@ -80,6 +86,11 @@ jobs:
             ARCHIVE="synapse-${TAG}-${TARGET}.tar.gz"
             tar -czf "$ARCHIVE" -C "$BIN_DIR" synapse
           fi
+          # A musl build is one file for every distribution only while nothing in it
+          # needs the loader of the machine that built it.
+          case "$TARGET" in
+          *-linux-*) file "$BIN_DIR/synapse" | grep -qE "static(ally|-pie) linked" ;;
+          esac
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           # Take the digest and write the line, rather than letting each
           # platform's tool spell it. Git Bash's sha256sum treats an archive as

@@ -1,262 +1,327 @@
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use serde_json::Value;
-use std::sync::OnceLock;
+//! The response envelope (Agent-First Data, protocol v1).
 
-/// Log metadata carried via response extensions, read by the access_log middleware.
-/// Avoids reading and re-parsing the response body for logging.
+use crate::error::IngestError;
+use agent_first_data::{Names, Redactor, json_error, json_result};
+use axum::Json;
+use axum::http::{HeaderValue, StatusCode, header::RETRY_AFTER};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
+use std::sync::OnceLock;
+use tracing::warn;
+
+/// Marks a response that is in the envelope, and carries what the access log shows.
 #[derive(Clone, Default)]
 pub struct LogMeta {
     pub result: Option<Value>,
     pub error: Option<Value>,
-    pub trace: Option<Value>,
 }
 
-/// API response that serializes JSON and attaches [`LogMeta`] as a response extension.
-pub struct ApiResponse {
-    status: StatusCode,
-    body: Value,
+/// A successful response.
+pub struct Success {
+    result: Value,
+    /// JSON Pointers of signed documents in the envelope.
+    documents: &'static [&'static str],
+    logged: bool,
 }
 
-pub type ApiResult = ApiResponse;
+pub type ApiResult = Result<Success, Refusal>;
 
-impl IntoResponse for ApiResponse {
-    fn into_response(self) -> axum::response::Response {
-        let log_meta = LogMeta {
-            result: self.body.get("result").cloned(),
-            error: self.body.get("error").cloned(),
-            trace: self.body.get("trace").cloned(),
+impl Success {
+    pub fn new(result: Value) -> Self {
+        Self {
+            result,
+            documents: &[],
+            logged: false,
+        }
+    }
+
+    /// Redaction leaves signed documents alone: a changed one is worthless, and its
+    /// field names are not ours.
+    pub fn with_documents(result: Value, documents: &'static [&'static str]) -> Self {
+        Self {
+            documents,
+            ..Self::new(result)
+        }
+    }
+
+    /// Show the result in the access log.
+    pub fn logged(mut self) -> Self {
+        self.logged = true;
+        self
+    }
+
+    fn envelope(self) -> (Value, bool) {
+        let mut envelope = json_result(self.result).trace(trace()).build().into_value();
+        let names = self
+            .documents
+            .iter()
+            .try_fold(Names::new(), |names, path| names.foreign_at_path(path));
+        match names {
+            Ok(names) => Redactor::new().names(names).redact_in_place(&mut envelope),
+            // Only a mistake in this program gets here; redacting too much is safe.
+            Err(_) => Redactor::new().redact_in_place(&mut envelope),
+        }
+        (envelope, self.logged)
+    }
+}
+
+impl IntoResponse for Success {
+    fn into_response(self) -> Response {
+        let (envelope, logged) = self.envelope();
+        let meta = LogMeta {
+            result: logged.then(|| envelope["result"].clone()),
+            error: None,
         };
-        let mut resp = (self.status, Json(self.body)).into_response();
-        resp.extensions_mut().insert(log_meta);
-        resp
+        respond(StatusCode::OK, envelope, meta)
     }
 }
 
-/// Storage backend name for trace metadata. Set once at startup.
-static STORAGE_BACKEND: OnceLock<String> = OnceLock::new();
-
-fn event_value(result: Result<agent_first_data::Event, agent_first_data::BuildError>) -> Value {
-    match result {
-        Ok(event) => event.into_value(),
-        Err(_) => serde_json::json!({
-            "kind": "error",
-            "error": {
-                "code": "internal_error",
-                "message": "Failed to construct the response event",
-                "hint": "retry later; if it persists, contact the synapse operator",
-                "retryable": false,
-            },
-            "trace": {},
-        }),
-    }
+/// A refused or failed request. The detail is logged and never sent, because it can
+/// quote other servers, storage, or the request.
+#[derive(Debug)]
+pub struct Refusal {
+    status: StatusCode,
+    code: &'static str,
+    detail: String,
+    retryable: bool,
+    retry_after_s: Option<u64>,
 }
 
-/// Scrub CMN v1's protocol-defined bare `url` fields without renaming them.
-fn redact_embedded_cmn_urls(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            for (name, field) in fields {
-                if name == "url"
-                    && let Value::String(raw_url) = field
-                {
-                    *raw_url = agent_first_data::redact_url_secrets(raw_url);
-                }
-                redact_embedded_cmn_urls(field);
-            }
+impl Refusal {
+    pub fn new(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            detail: detail.into(),
+            retryable: status.is_server_error(),
+            retry_after_s: None,
         }
-        Value::Array(items) => {
-            for item in items {
-                redact_embedded_cmn_urls(item);
-            }
-        }
-        _ => {}
     }
-}
 
-/// Scrub scheme-prefixed URLs before diagnostic prose enters an event.
-fn redact_urls_in_text(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut rendered = String::with_capacity(text.len());
-    let mut copied_until = 0;
-    let mut search_from = 0;
+    pub fn bad_request(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, detail)
+    }
 
-    while let Some(relative) = text[search_from..].find("://") {
-        let separator = search_from + relative;
-        let mut start = separator;
-        while start > 0
-            && bytes[start - 1].is_ascii()
-            && (bytes[start - 1].is_ascii_alphanumeric()
-                || matches!(bytes[start - 1], b'+' | b'-' | b'.'))
-        {
-            start -= 1;
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", detail)
+    }
+
+    /// A function that this node does not have, now or later.
+    pub fn disabled(code: &'static str) -> Self {
+        Self {
+            retryable: false,
+            ..Self::new(StatusCode::SERVICE_UNAVAILABLE, code, "not enabled")
         }
-        if start == separator || !bytes[start].is_ascii_alphabetic() {
-            search_from = separator + 3;
-            continue;
-        }
+    }
 
-        let mut end = separator + 3;
-        while end < bytes.len()
-            && !bytes[end].is_ascii_whitespace()
-            && !matches!(
-                bytes[end],
-                b'"' | b'\'' | b'<' | b'>' | b'{' | b'}' | b'\\' | b'|'
+    pub fn rate_limited(retry_after_s: u64) -> Self {
+        Self {
+            retryable: true,
+            retry_after_s: Some(retry_after_s),
+            ..Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "over the limit",
             )
-        {
-            end += 1;
-        }
-        while end > separator + 3
-            && matches!(
-                bytes[end - 1],
-                b'.' | b',' | b';' | b':' | b'!' | b')' | b']'
-            )
-        {
-            end -= 1;
-        }
-
-        rendered.push_str(&text[copied_until..start]);
-        rendered.push_str(&agent_first_data::redact_url_secrets(&text[start..end]));
-        copied_until = end;
-        search_from = end.max(separator + 3);
-    }
-
-    rendered.push_str(&text[copied_until..]);
-    rendered
-}
-
-fn redact_boundary_value(mut value: Value) -> Value {
-    redact_embedded_cmn_urls(&mut value);
-    agent_first_data::Redactor::new().redact_in_place(&mut value);
-    value
-}
-
-/// Set the storage backend name for response traces. Call once at startup.
-pub fn set_storage_backend(backend: &str) {
-    let _ = STORAGE_BACKEND.set(backend.to_string());
-}
-
-/// Build the base trace object with node operational state.
-/// Always present in every response so visitors know the node's configuration.
-fn base_trace() -> serde_json::Map<String, Value> {
-    let mut map = serde_json::Map::new();
-    if let Some(backend) = STORAGE_BACKEND.get() {
-        map.insert("storage".to_string(), Value::String(backend.clone()));
-    }
-    map
-}
-
-/// Success with result only (trace contains base node state)
-pub fn success(result: Value) -> ApiResult {
-    let trace = Value::Object(base_trace());
-    let event = agent_first_data::json_result(result).trace(trace).build();
-    let resp = redact_boundary_value(event.into_value());
-    ApiResponse {
-        status: StatusCode::OK,
-        body: resp,
-    }
-}
-
-/// Success with extra trace metadata (merges handler fields into base node state)
-pub fn success_trace(result: Value, trace: Value) -> ApiResult {
-    let mut base = base_trace();
-    if let Value::Object(extra) = trace {
-        for (k, v) in extra {
-            base.insert(k, v);
         }
     }
-    let event = agent_first_data::json_result(result)
-        .trace(Value::Object(base))
-        .build();
-    let resp = redact_boundary_value(event.into_value());
-    ApiResponse {
-        status: StatusCode::OK,
-        body: resp,
+
+    /// For a response that did not come from a handler, such as an unknown route.
+    pub fn of_status(status: StatusCode) -> Self {
+        let code = match status {
+            StatusCode::NOT_FOUND => "route_not_found",
+            StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+            StatusCode::PAYLOAD_TOO_LARGE => "body_too_large",
+            status if status.is_server_error() => "internal_error",
+            _ => "request_invalid",
+        };
+        Self::new(status, code, "refused before a handler")
+    }
+
+    fn envelope(&self) -> Value {
+        let (message, hint) = describe(self.code);
+        json_error(self.code, message)
+            .hint(hint)
+            .retryable(self.retryable)
+            .trace(trace())
+            .build()
+            .map(agent_first_data::Event::into_value)
+            .unwrap_or_else(|_| {
+                json!({"kind": "error", "error": {"code": self.code, "message": message}, "trace": {}})
+            })
     }
 }
 
-/// Error encoded as an AFDATA protocol-v1 error event.
-///
-/// `diagnostic_detail` is accepted for source compatibility but is never
-/// returned to clients. Callers log it separately; the public response uses
-/// the stable code-owned message below so parser, storage, network, and
-/// user-controlled errors cannot leak data through protocol prose.
-pub fn error(status: StatusCode, code: &str, _diagnostic_detail: &str) -> ApiResult {
-    error_hint(
-        status,
-        code,
-        default_error_message(code),
-        Some(default_error_hint(code)),
-    )
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        warn!(code = self.code, error = %self.detail, "Request refused");
+        let envelope = self.envelope();
+        let meta = LogMeta {
+            result: None,
+            error: Some(envelope["error"].clone()),
+        };
+        let mut response = respond(self.status, envelope, meta);
+        if let Some(seconds) = self.retry_after_s {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
+    }
 }
 
-fn error_hint(status: StatusCode, code: &str, message: &str, hint: Option<&str>) -> ApiResult {
-    let hint = hint
-        .filter(|hint| !hint.trim().is_empty())
-        .unwrap_or_else(|| default_error_hint(code));
-    let message = redact_urls_in_text(message);
-    let hint = redact_urls_in_text(hint);
-    let resp = redact_boundary_value(event_value(
-        agent_first_data::json_error(code, &message)
-            .hint(&hint)
-            .trace(Value::Object(base_trace()))
-            .build(),
-    ));
-    ApiResponse { status, body: resp }
+impl From<IngestError> for Refusal {
+    fn from(error: IngestError) -> Self {
+        Self {
+            status: StatusCode::from_u16(error.http_status())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            code: error.code(),
+            retryable: error.is_retryable(),
+            detail: error.to_string(),
+            retry_after_s: None,
+        }
+    }
 }
 
-fn default_error_message(code: &str) -> &'static str {
+impl From<anyhow::Error> for Refusal {
+    fn from(error: anyhow::Error) -> Self {
+        IngestError::from(error).into()
+    }
+}
+
+/// A value in a path or query that is not what it should be.
+impl From<substrate::Error> for Refusal {
+    fn from(error: substrate::Error) -> Self {
+        Self::bad_request(error.code().as_str(), error.to_string())
+    }
+}
+
+fn respond(status: StatusCode, envelope: Value, meta: LogMeta) -> Response {
+    let mut response = (status, Json(envelope)).into_response();
+    response.extensions_mut().insert(meta);
+    response
+}
+
+static STORAGE_BACKEND: OnceLock<&'static str> = OnceLock::new();
+
+/// Name the storage backend in the trace of every response. Call once at startup.
+pub fn set_storage_backend(backend: &'static str) {
+    let _ = STORAGE_BACKEND.set(backend);
+}
+
+fn trace() -> Map<String, Value> {
+    STORAGE_BACKEND
+        .get()
+        .map(|backend| Map::from_iter([("storage".to_owned(), json!(backend))]))
+        .unwrap_or_default()
+}
+
+/// Message and hint of an error code.
+fn describe(code: &str) -> (&'static str, &'static str) {
     match code {
-        "domain_invalid" => "The domain is invalid",
-        "hash_invalid" => "The content hash is invalid",
-        "uri_invalid" => "The CMN URI is invalid",
-        "field_missing" => "A required request field is missing or invalid",
-        "invalid_capsule" | "schema_invalid" => "The submitted CMN capsule is invalid",
-        "timestamp_future" => "The submitted timestamp is outside the accepted clock window",
-        "key_fetch_failed" => "The signing key could not be resolved",
-        "invalid_signature" | "signature_invalid" => {
-            "The submitted signature could not be verified"
-        }
-        "version_not_newer" => "The submitted version is not newer than the stored version",
-        "not_found" => "The requested resource was not found",
-        "unauthorized" => "The request is not authorized",
-        "rate_limited" => "Too many requests",
-        "cmn_fetch_failed" => "The live CMN document could not be fetched or verified",
-        "cursor_invalid" => "The pagination cursor is invalid",
-        "search_unavailable" => "Search is not available on this node",
-        "search_failed" => "The search request could not be completed",
-        "relay_unavailable" => "The Nostr relay is not available on this node",
-        "internal_error" => "The request could not be completed",
-        _ => "The request failed",
-    }
-}
-
-fn default_error_hint(code: &str) -> &'static str {
-    match code {
-        "domain_invalid" => "use a valid DNS domain from a CMN URI or cmn.json",
-        "hash_invalid" => "use a valid b3 content hash from a CMN spore URI",
-        "uri_invalid" => "use a CMN URI in the form cmn://domain or cmn://domain/b3.hash",
-        "field_missing" => "provide every required request field with the documented type",
-        "invalid_capsule" | "schema_invalid" => {
-            "submit a signed CMN capsule that matches the CMN schema"
-        }
-        "timestamp_future" => "synchronize the sender clock and submit the current signed version",
-        "key_fetch_failed" | "cmn_fetch_failed" => {
-            "verify the domain is reachable and publishes a valid signed cmn.json"
-        }
-        "version_not_newer" => "submit a version with a later signed timestamp",
-        "not_found" => "verify the domain/hash and wait for indexing before retrying",
-        "unauthorized" | "invalid_signature" | "signature_invalid" => {
-            "verify the signing key, token, and signature"
-        }
-        "rate_limited" => "wait before retrying or reduce request rate",
-        "cursor_invalid" => "omit the cursor or use the opaque cursor from the preceding response",
-        "search_unavailable" => "enable search on this node or query another Synapse",
-        "search_failed" => "retry later; if it persists, contact the synapse operator",
-        "relay_unavailable" => "enable the Nostr relay or connect to another Synapse",
-        "internal_error" => "retry later; if it persists, contact the synapse operator",
-        _ => "read the error field, correct the request, and retry",
+        "invalid_domain" => ("The domain is invalid", "use a lowercase domain name"),
+        "invalid_hash" => (
+            "The content hash is invalid",
+            "use the b3 hash from a CMN URI",
+        ),
+        "invalid_json" | "duplicate_json_key" | "integer_out_of_range" => (
+            "The document is not valid JSON for CMN",
+            "send the signed document as it was published",
+        ),
+        "schema_unknown" | "schema_invalid" => (
+            "The document does not match a CMN schema",
+            "send a signed cmn.json, spore, mycelium, or taste of the current protocol",
+        ),
+        "uri_hash_mismatch" | "uri_mismatch" | "domain_mismatch" | "missing_hash" => (
+            "The URI does not match the document",
+            "send the signed document unchanged",
+        ),
+        "timestamp_in_future" => (
+            "The document is dated in the future",
+            "synchronize the clock of the signer and sign again",
+        ),
+        "signature_invalid" | "key_untrusted" | "key_history_invalid" => (
+            "The signature could not be verified with the keys of the domain",
+            "check that the domain publishes the signing key in its cmn.json",
+        ),
+        "domain_key_rotation_unproven" => (
+            "The new key of the domain is not signed by the previous one",
+            "add the signed key history to cmn.json",
+        ),
+        "domain_state_rollback" => (
+            "A later cmn.json of this domain is known",
+            "publish cmn.json with a higher serial",
+        ),
+        "domain_state_equivocation" => (
+            "Another cmn.json with the same serial is known",
+            "publish cmn.json with a higher serial",
+        ),
+        "domain_state_jump" => (
+            "The serial of cmn.json advances too far at once",
+            "publish cmn.json with the next serial",
+        ),
+        "mycelium_stale" => (
+            "The mycelium is older than the current one",
+            "sign the mycelium with a later time, or name it in a new cmn.json",
+        ),
+        "mycelium_conflict" => (
+            "The current mycelium has the same time and other content",
+            "sign the mycelium with a later time, or name it in a new cmn.json",
+        ),
+        "cmn_fetch_failed" => (
+            "The cmn.json of the domain could not be fetched",
+            "check that the domain is reachable and serves cmn.json, then retry",
+        ),
+        "cmn_not_live" => (
+            "The domain does not serve this cmn.json yet",
+            "publish it at the domain, then retry",
+        ),
+        "document_fetch_failed" => (
+            "The document could not be fetched from its host",
+            "check that the host serves it, then retry",
+        ),
+        "parameter_missing" => (
+            "A required query parameter is missing",
+            "see the description of the route",
+        ),
+        "parameter_invalid" => (
+            "A query parameter is unknown, repeated, or malformed",
+            "see the description of the route",
+        ),
+        "cursor_invalid" => (
+            "The cursor is invalid",
+            "use the cursor of the previous page, or none",
+        ),
+        "not_found" => (
+            "This node does not have the requested object",
+            "check the hash or domain, or send the document with a pulse",
+        ),
+        "route_not_found" => ("There is no such route", "check the path"),
+        "method_not_allowed" => (
+            "The route does not take this method",
+            "see the Allow header",
+        ),
+        "body_too_large" => ("The request body is too large", "send a single document"),
+        "unauthorized" => (
+            "The request is not authorized",
+            "send the admin token as a bearer token",
+        ),
+        "rate_limited" => ("Too many requests", "retry after the time in Retry-After"),
+        "search_unavailable" => (
+            "Search is not enabled on this node",
+            "query another Synapse",
+        ),
+        "search_failed" => ("The search could not be completed", "retry later"),
+        "relay_unavailable" => (
+            "The Nostr relay is not enabled on this node",
+            "connect to another Synapse",
+        ),
+        "admin_unavailable" => (
+            "The admin API is not enabled on this node",
+            "set admin_token_secret in the configuration",
+        ),
+        "internal_error" => ("The request could not be completed", "retry later"),
+        _ => ("The request failed", "correct the request and retry"),
     }
 }
 
@@ -266,45 +331,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn response_boundary_redacts_canonical_and_embedded_cmn_fields() {
-        let response = success(serde_json::json!({
+    fn redaction_covers_our_fields_and_leaves_signed_documents_alone() {
+        let document = json!({
+            "token_secret": "signed",
+            "capsule": {"dist": [{"url": "https://user:signed@example.com/a?token_secret=x"}]},
+        });
+        let result = json!({
             "token_secret": "field-canary",
-            "capsule": {
-                "dist": [{
-                    "url": "https://user:password@example.com/archive?token_secret=query-canary"
-                }]
-            }
-        }));
-        let rendered = serde_json::to_string(&response.body).unwrap();
-
-        for canary in ["field-canary", "password", "query-canary"] {
-            assert!(!rendered.contains(canary), "leaked {canary}: {rendered}");
-        }
-        assert!(agent_first_data::validate_protocol_event(&response.body, true).is_ok());
+            "document": document,
+            "tastes": [document],
+        });
+        let (envelope, _) =
+            Success::with_documents(result, &["/result/document", "/result/tastes/-"]).envelope();
+        assert!(!envelope.to_string().contains("field-canary"));
+        assert_eq!(envelope["result"]["document"], document);
+        assert_eq!(envelope["result"]["tastes"][0], document);
+        assert!(agent_first_data::validate_protocol_event(&envelope).is_ok());
     }
 
     #[test]
-    fn error_boundary_does_not_echo_untrusted_diagnostic_prose() {
-        let response = error(
+    fn an_error_does_not_send_its_detail() {
+        let refusal = Refusal::new(
             StatusCode::BAD_GATEWAY,
             "upstream_failed",
-            "request to (https://user:password@example.com/api?token_secret=query-canary) failed",
+            "request to https://user:password@example.com/api?token_secret=canary failed",
         );
-        let rendered = serde_json::to_string(&response.body).unwrap();
-
-        assert!(!rendered.contains("password"));
-        assert!(!rendered.contains("query-canary"));
-        assert_eq!(response.body["error"]["message"], "The request failed");
-        assert!(agent_first_data::validate_protocol_event(&response.body, true).is_ok());
+        let envelope = refusal.envelope();
+        let text = envelope.to_string();
+        assert!(!text.contains("password") && !text.contains("canary"));
+        assert_eq!(envelope["error"]["message"], "The request failed");
+        assert_eq!(envelope["error"]["retryable"], true);
+        assert!(agent_first_data::validate_protocol_event(&envelope).is_ok());
     }
 
     #[test]
-    fn diagnostic_url_scanner_scrubs_url_credentials_and_secret_queries() {
-        let rendered = redact_urls_in_text(
-            "request to https://user:password@example.com/api?token_secret=query-canary failed",
-        );
-
-        assert!(!rendered.contains("password"));
-        assert!(!rendered.contains("query-canary"));
+    fn a_rate_limit_says_when_to_return() {
+        let response = Refusal::rate_limited(1).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[RETRY_AFTER], "1");
     }
 }

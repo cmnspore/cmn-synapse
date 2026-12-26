@@ -35,3 +35,22 @@ jobs:
 
       - name: Test
         run: cargo test
+
+  # The release builds for Windows, so a change that does not compile there
+  # stops here, before a tag exists.
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check

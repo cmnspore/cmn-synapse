@@ -10,38 +10,54 @@ afdata_args_parse "$@"
 
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_dir"
-container_id=""
+runtime=""
+container_name="synapse-test-postgres-$$"
 cleanup() {
-  if [ -n "$container_id" ]; then
-    docker rm -f "$container_id" >/dev/null 2>&1 || true
+  if [ -n "$runtime" ]; then
+    "$runtime" stop "$container_name" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
 
+# The first installed runtime whose service answers.
+find_runtime() {
+  if command -v container >/dev/null 2>&1 && container system status >/dev/null 2>&1; then
+    runtime=container
+  elif command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then
+    runtime=podman
+  elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    runtime=docker
+  fi
+}
+
 if [ -z "${SYNAPSE_TEST_POSTGRES_URL_SECRET:-}" ]; then
-  if ! command -v docker >/dev/null 2>&1; then
-    afdata_error postgres_fixture_unavailable "Docker or SYNAPSE_TEST_POSTGRES_URL_SECRET is required"
+  find_runtime
+  if [ -z "$runtime" ]; then
+    afdata_error postgres_fixture_unavailable "No container runtime is running" \
+      "start Apple container, Podman, or Docker, or set SYNAPSE_TEST_POSTGRES_URL_SECRET" || :
     exit 1
   fi
-  afdata_run --quiet docker info
-  afdata_log info "Starting disposable PostgreSQL 18 fixture"
-  container_id="$(docker run -d --rm --publish 127.0.0.1::5432 --env POSTGRES_HOST_AUTH_METHOD=trust postgres:18)"
+  port=$((20000 + RANDOM % 20000))
+  afdata_log info "Starting a disposable PostgreSQL 18" --field runtime --text="$runtime"
+  afdata_run --quiet "$runtime" run --detach --rm --name "$container_name" \
+    --publish "127.0.0.1:$port:5432" --env POSTGRES_HOST_AUTH_METHOD=trust \
+    docker.io/library/postgres:18
   ready=false
   for _ in {1..60}; do
-    if docker exec "$container_id" pg_isready -U postgres >/dev/null 2>&1; then
+    # Over TCP: the temporary server of the first start only has a socket.
+    if "$runtime" exec "$container_name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
       ready=true
       break
     fi
     sleep 1
   done
   if [ "$ready" != true ]; then
-    afdata_error postgres_fixture_unavailable "PostgreSQL fixture did not become ready"
+    afdata_error postgres_fixture_unavailable "PostgreSQL did not become ready" || :
     exit 1
   fi
-  port="$(docker inspect --format '{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}' "$container_id")"
   export SYNAPSE_TEST_POSTGRES_URL_SECRET="postgres://postgres@127.0.0.1:$port/postgres"
 fi
 
-afdata_log info "Running isolated PostgreSQL storage and crawler regressions"
-afdata_run cargo test --all-features postgres_contract -- --ignored --test-threads=1
-afdata_result "PostgreSQL regressions passed"
+afdata_log info "Running the tests that need PostgreSQL"
+afdata_run cargo test --all-features postgres_contract -- --ignored --test-threads=4
+afdata_result "PostgreSQL tests passed"

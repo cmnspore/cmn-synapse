@@ -1,40 +1,30 @@
 use super::AppState;
-use super::response;
+use super::response::Refusal;
 use axum::extract::State;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
-/// WebSocket upgrade handler for the Nostr relay endpoint.
-pub async fn nostr_relay_handler(
-    ws: WebSocketUpgrade,
+/// `GET /synapse/nostr`: the relay, over a WebSocket.
+pub async fn nostr_relay(
     State(state): State<Arc<AppState>>,
-) -> axum::response::Response {
-    match state.nostr_relay {
-        Some(ref relay_state) => {
-            tracing::info!("Nostr relay: WebSocket upgrade accepted");
-            let relay_state = relay_state.clone();
-
-            // Apply WebSocket message size limit from config
-            let max_ws_bytes = state
-                .config
-                .nostr
-                .as_ref()
-                .map(|n| n.max_ws_message_bytes)
-                .unwrap_or(262_144);
-
-            ws.max_message_size(max_ws_bytes)
-                .on_upgrade(move |socket| crate::relay::handle_connection(socket, relay_state))
-        }
-        None => {
-            tracing::warn!("Nostr relay: not configured, returning 503");
-            response::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "relay_unavailable",
-                "Nostr relay is not configured on this node",
-            )
-            .into_response()
-        }
-    }
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Some(bridge) = state.pipeline.nostr.clone() else {
+        return Refusal::disabled("relay_unavailable").into_response();
+    };
+    let upgrade = match upgrade {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let max_message_bytes = state
+        .config
+        .nostr
+        .as_ref()
+        .map_or(256 * 1024, |nostr| nostr.max_ws_message_bytes);
+    let pipeline = state.pipeline.clone();
+    upgrade
+        .max_message_size(max_message_bytes)
+        .on_upgrade(move |socket| crate::relay::handle_connection(socket, bridge, pipeline))
 }

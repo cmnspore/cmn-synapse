@@ -1,8 +1,9 @@
 //! Closed-world command-line registry for the service binary.
 
-use agent_first_data::{
+use agent_first_data::OutputFormat;
+use agent_first_data::cli::{
     ArgSpec, BuiltCliSpec, CliEmitter, CliHandler, CliMain, CliSpec, CliSpecError, CliStop,
-    Combination, CommandSpec, OutputFormat, OutputSpec, OutputTo, PreparedCli, ResolvedInvocation,
+    Combination, CommandSpec, OutputSpec, OutputTo, PreparedCli, ResolvedInvocation,
     build_afdata_cli,
 };
 use std::process::ExitCode;
@@ -11,7 +12,6 @@ use std::process::ExitCode;
 pub struct Args {
     pub config: String,
     pub rebuild_search: bool,
-    pub prune_nostr: bool,
 }
 
 fn service_output() -> OutputSpec {
@@ -21,7 +21,7 @@ fn service_output() -> OutputSpec {
 }
 
 fn lifecycle_output() -> OutputSpec {
-    OutputSpec::protocol_finite(
+    OutputSpec::protocol(
         ["json", "yaml", "plain"],
         ["split", "stdout", "stderr"],
         "json",
@@ -40,6 +40,7 @@ fn cli_spec() -> Result<BuiltCliSpec, CliSpecError> {
                 .about("Run the indexer or rebuild its search vectors")
                 .arg(
                     ArgSpec::option("--config", "PATH")
+                        .nonempty()
                         .default("config.yml")
                         .about("Configuration file path"),
                 )
@@ -47,21 +48,10 @@ fn cli_spec() -> Result<BuiltCliSpec, CliSpecError> {
                     "Rebuild the search vector index from storage, then exit; requires the \
                          ruvector feature and a running embedding server",
                 ))
-                .arg(ArgSpec::flag("--prune-nostr").about(
-                    "Delete stored Nostr events whose exact content is absent from CMN storage, then exit",
-                ))
                 .combination(
                     Combination::new("serve")
                         .action("serve")
                         .about("Run the federated indexer services")
-                        .optional(["config"])
-                        .output(service_output()),
-                )
-                .combination(
-                    Combination::new("prune-nostr")
-                        .action("prune_nostr")
-                        .about("Clean legacy relay history against verified CMN storage")
-                        .required(["prune_nostr"])
                         .optional(["config"])
                         .output(service_output()),
                 )
@@ -91,7 +81,6 @@ fn serve_args(invocation: &ResolvedInvocation) -> Result<Args, CliStop> {
     Ok(Args {
         config: config_of(invocation)?,
         rebuild_search: false,
-        prune_nostr: false,
     })
 }
 
@@ -99,23 +88,13 @@ fn rebuild_search_args(invocation: &ResolvedInvocation) -> Result<Args, CliStop>
     Ok(Args {
         config: config_of(invocation)?,
         rebuild_search: invocation.flag("rebuild_search")?,
-        prune_nostr: false,
     })
 }
 
-fn prune_nostr_args(invocation: &ResolvedInvocation) -> Result<Args, CliStop> {
-    Ok(Args {
-        config: config_of(invocation)?,
-        rebuild_search: false,
-        prune_nostr: invocation.flag("prune_nostr")?,
-    })
-}
-
-fn actions() -> [(&'static str, CliHandler<Args>); 3] {
+fn actions() -> [(&'static str, CliHandler<Args>); 2] {
     [
         ("serve", serve_args),
         ("rebuild_search", rebuild_search_args),
-        ("prune_nostr", prune_nostr_args),
     ]
 }
 
@@ -136,8 +115,7 @@ pub fn emit_domain_error(code: &str, message: &str, hint: &str) -> ExitCode {
         Ok(event) => event,
         Err(_) => return ExitCode::from(4),
     };
-    let mut emitter =
-        CliEmitter::from_output_to(OutputTo::Stderr, OutputFormat::Json).with_strict_protocol();
+    let mut emitter = CliEmitter::from_output_to(OutputTo::Stderr, OutputFormat::Json);
     ExitCode::from(emitter.finish(event, 1))
 }
 
@@ -145,28 +123,27 @@ pub fn emit_domain_error(code: &str, message: &str, hint: &str) -> ExitCode {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use agent_first_data::{CliOutcome, render_cli_reference};
+    use agent_first_data::cli::{CLI_HELP_SCHEMA, CliOutcome, render_cli_reference};
 
     #[test]
     fn every_registered_shape_resolves_and_dispatches() {
         let cli = cli_spec().unwrap();
         let app = cli.bind_actions(actions()).unwrap();
         // Each maintenance shape must carry its action through to the args.
-        let mut modes: Vec<(String, bool, bool)> = app
+        let mut modes: Vec<(String, bool)> = app
             .call_every_combination()
             .into_iter()
             .map(|(combination, args)| {
                 let args = args.unwrap();
-                (combination, args.rebuild_search, args.prune_nostr)
+                (combination, args.rebuild_search)
             })
             .collect();
         modes.sort();
         assert_eq!(
             modes,
             [
-                ("prune-nostr".to_string(), false, true),
-                ("rebuild-search".to_string(), true, false),
-                ("serve".to_string(), false, false),
+                ("rebuild-search".to_string(), true),
+                ("serve".to_string(), false),
             ]
         );
     }
@@ -177,8 +154,8 @@ mod tests {
         let CliOutcome::Help(help) = cli.resolve_from(["synapse", "--help"]).unwrap() else {
             panic!("expected help");
         };
-        assert_eq!(help.model().schema, "cli-help-v2");
-        assert_eq!(help.model().shapes.len(), 3);
+        assert_eq!(help.model().schema, CLI_HELP_SCHEMA);
+        assert_eq!(help.model().shapes.len(), 2);
         assert!(
             help.model()
                 .shapes

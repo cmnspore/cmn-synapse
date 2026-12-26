@@ -1,717 +1,570 @@
-//! Unified CMN payload ingestion pipeline.
+//! The one way in for signed documents.
 //!
-//! Single entry point for validating, verifying, and storing CMN payloads
-//! regardless of transport (HTTP pulse, Nostr event, or future sources).
-//!
-//! ```text
-//! HTTP pulse ──┐
-//!              ├──→ validate_and_verify() ──→ VerifiedPulse ──→ store()
-//! Nostr event ─┘
-//! ```
+//! HTTP pulses, Nostr events, and the crawler all hand over the bytes they
+//! received. Parsing, verification, storage, and the indexes happen here.
 
-use crate::cmn_cache::{CmnCache, KeySource, ResolvedKey};
-use crate::handlers::AppState;
-use crate::storage::{SporeBond, Storage, StorageBackend};
-use anyhow::Result;
+use crate::domains::{Domains, HeldDomain};
+use crate::error::IngestError;
+use crate::storage::{CurrentMycelium, DocumentKind, NewDocument, SharedStorage, TasteEntry};
+use crate::time::now_epoch_ms;
 use serde_json::Value;
-use tracing::{Instrument, info, info_span, warn};
+use std::sync::Arc;
+use substrate::client::HttpClient;
+use substrate::{
+    CheckedCapsule, CmnUri, Core, DEFAULT_MAX_SERIAL_JUMP, Domain, DomainStatePin, ErrorCode,
+    KeyEvidence, MyceliumCore, MyceliumOrder, PinTransition, SchemaType, SporeCore, TasteCore,
+    VerifiedCapsule, VerifiedDomain, canonical_json, check_not_in_future, parse_json, taste_target,
+};
+use tokio::sync::Notify;
+use tracing::info;
+#[cfg(feature = "nostr")]
+use tracing::warn;
 
-/// The result of a successful validation + verification pass.
-#[allow(dead_code)]
-pub struct VerifiedPulse {
-    pub payload: Value,
-    pub data: Vec<u8>,
-    pub content_type: &'static str,
-    pub domain: String,
-    pub author_domain: String,
-    pub uri: String,
-    pub hash: Option<String>,
-    pub timestamp: u64,
-    pub host_key: String,
-    pub host_key_source: KeySource,
-    pub host_key_hint: Option<String>,
-    pub author_key: Option<String>,
-    pub author_key_source: Option<KeySource>,
-    pub author_key_hint: Option<String>,
-    pub spore_bonds: Vec<SporeBond>,
-    pub taste_target_uri: Option<String>,
+/// Where a document came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// Sent over HTTP. Accepted documents are published to Nostr.
+    Pulse,
+    Nostr,
+    /// Requested by this node from the host named in the URI.
+    Crawl,
 }
 
-enum ParsedPayload {
-    Spore(substrate::Spore),
-    Mycelium(substrate::Mycelium),
-    Taste(substrate::Taste),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Accepted,
+    /// The document was already here. Nothing changed.
+    Duplicate,
 }
 
-impl ParsedPayload {
-    fn content_type(&self) -> &'static str {
+impl Status {
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Spore(_) => "spore",
-            Self::Mycelium(_) => "mycelium",
-            Self::Taste(_) => "taste",
-        }
-    }
-
-    fn uri(&self) -> &str {
-        match self {
-            Self::Spore(spore) => spore.uri(),
-            Self::Mycelium(mycelium) => mycelium.uri(),
-            Self::Taste(taste) => taste.uri(),
-        }
-    }
-
-    fn author_domain(&self) -> &str {
-        match self {
-            Self::Spore(spore) => spore.author_domain(),
-            Self::Mycelium(mycelium) => mycelium.author_domain(),
-            Self::Taste(taste) => taste.author_domain(),
-        }
-    }
-
-    fn timestamp_ms(&self) -> u64 {
-        match self {
-            Self::Spore(spore) => spore.timestamp_ms(),
-            Self::Mycelium(mycelium) => mycelium.timestamp_ms(),
-            Self::Taste(taste) => taste.timestamp_ms(),
-        }
-    }
-
-    fn embedded_core_key(&self) -> Option<&str> {
-        match self {
-            Self::Spore(spore) => spore.embedded_core_key(),
-            Self::Mycelium(mycelium) => mycelium.embedded_core_key(),
-            Self::Taste(taste) => taste.embedded_core_key(),
-        }
-    }
-
-    fn spore_bonds(&self) -> Vec<SporeBond> {
-        match self {
-            Self::Spore(spore) => spore.extract_bonds(),
-            Self::Mycelium(_) | Self::Taste(_) => Vec::new(),
-        }
-    }
-
-    fn taste_target_uri(&self) -> Result<Option<String>, IngestError> {
-        match self {
-            Self::Taste(taste) => substrate::normalize_taste_target_uri(taste.target_uri())
-                .map(Some)
-                .map_err(|e| IngestError::UriInvalid(e.to_string())),
-            Self::Spore(_) | Self::Mycelium(_) => Ok(None),
-        }
-    }
-
-    fn verify_signatures(&self, host_key: &str, author_key: &str) -> anyhow::Result<()> {
-        match self {
-            Self::Spore(spore) => spore.verify_signatures(host_key, author_key),
-            Self::Mycelium(mycelium) => mycelium.verify_signatures(host_key, author_key),
-            Self::Taste(taste) => taste.verify_signatures(host_key, author_key),
-        }
-    }
-
-    fn verified_uri_hash(&self, expected_hash: Option<&str>) -> anyhow::Result<Option<String>> {
-        match self {
-            Self::Spore(_) => Ok(expected_hash.map(str::to_string)),
-            Self::Mycelium(mycelium) => match expected_hash {
-                Some(hash) => {
-                    mycelium.verify_uri_hash(hash)?;
-                    Ok(Some(hash.to_string()))
-                }
-                None => mycelium.computed_uri_hash().map(Some),
-            },
-            Self::Taste(taste) => match expected_hash {
-                Some(hash) => {
-                    taste.verify_uri_hash(hash)?;
-                    Ok(Some(hash.to_string()))
-                }
-                None => taste.computed_uri_hash().map(Some),
-            },
+            Self::Accepted => "accepted",
+            Self::Duplicate => "duplicate",
         }
     }
 }
 
-#[derive(Debug)]
-pub enum StoreError {
-    VersionNotNewer {
-        incoming_timestamp_epoch_ms: u64,
-        cached_timestamp_epoch_ms: u64,
-    },
-    Internal(anyhow::Error),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub status: Status,
+    pub uri: CmnUri,
 }
 
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::VersionNotNewer {
-                incoming_timestamp_epoch_ms,
-                cached_timestamp_epoch_ms,
-            } => write!(
-                f,
-                "Mycelium timestamp {} is not newer than cached version {}",
-                incoming_timestamp_epoch_ms, cached_timestamp_epoch_ms
-            ),
-            Self::Internal(err) => write!(f, "{}", err),
-        }
-    }
+/// Limits for documents of each kind and time.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub max_skew_ms: u64,
+    pub max_taste_skew_ms: u64,
+    pub max_mycelium_bytes: u64,
+    pub max_spore_bytes: u64,
+    pub max_taste_bytes: u64,
 }
 
-impl std::error::Error for StoreError {}
-
-impl StoreError {
-    pub fn status_code(&self) -> u16 {
-        match self {
-            Self::VersionNotNewer { .. } => 409,
-            Self::Internal(_) => 500,
+impl Limits {
+    pub fn new(config: &crate::config::AppConfig) -> Self {
+        Self {
+            max_skew_ms: config.pulse.max_clock_skew_s.saturating_mul(1000),
+            max_taste_skew_ms: config.pulse.max_taste_clock_skew_s.saturating_mul(1000),
+            max_mycelium_bytes: config.cache.max_mycelium_bytes,
+            max_spore_bytes: config.cache.max_spore_bytes,
+            max_taste_bytes: config.cache.max_taste_bytes,
         }
     }
 
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::VersionNotNewer { .. } => "version_not_newer",
-            Self::Internal(_) => "internal_error",
+    pub(crate) fn max_bytes(&self, kind: DocumentKind) -> u64 {
+        match kind {
+            DocumentKind::Spore => self.max_spore_bytes,
+            DocumentKind::Mycelium => self.max_mycelium_bytes,
+            DocumentKind::Taste => self.max_taste_bytes,
         }
     }
 }
 
-impl From<anyhow::Error> for StoreError {
-    fn from(err: anyhow::Error) -> Self {
-        Self::Internal(err)
+/// Verifies documents and brings them into the indexes.
+pub struct Pipeline {
+    pub(crate) storage: SharedStorage,
+    pub(crate) domains: Domains,
+    pub(crate) client: HttpClient,
+    pub(crate) limits: Limits,
+    #[cfg(feature = "nostr")]
+    pub(crate) nostr: Option<Arc<crate::nostr::NostrBridge>>,
+    /// Wakes the crawler.
+    pub(crate) sync_requested: Notify,
+    /// Wakes the search indexer.
+    pub(crate) index_requested: Arc<Notify>,
+}
+
+/// What the indexes take from a core.
+trait Indexed: Core {
+    const KIND: DocumentKind;
+
+    fn bonds(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn taste(&self) -> Option<TasteEntry> {
+        None
     }
 }
 
-/// Typed ingestion errors with enough context for both HTTP (→ status code)
-/// and Nostr (→ anyhow) callers to produce good messages.
-#[derive(Debug)]
-pub enum IngestError {
-    SchemaInvalid(String),
-    SchemaUnknown(String),
-    UriInvalid(String),
-    HashInvalid(String),
-    TimestampFuture(String),
-    KeyFetchFailed {
-        domain: String,
-        error: String,
-    },
-    SignatureInvalid {
-        error: String,
-        fallback_hint: Option<String>,
-    },
-    KeyMismatch {
-        core_key: String,
-        expected_key: String,
-    },
-    Serialization(String),
-}
+impl Indexed for SporeCore {
+    const KIND: DocumentKind = DocumentKind::Spore;
 
-impl std::fmt::Display for IngestError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SchemaInvalid(e) => write!(f, "Schema validation failed: {}", e),
-            Self::SchemaUnknown(e) => write!(f, "Unknown schema: {}", e),
-            Self::UriInvalid(e) => write!(f, "URI invalid: {}", e),
-            Self::HashInvalid(e) => write!(f, "Hash invalid: {}", e),
-            Self::TimestampFuture(e) => write!(f, "Timestamp too far in future: {}", e),
-            Self::KeyFetchFailed { domain, error } => {
-                write!(f, "Failed to resolve key for {}: {}", domain, error)
-            }
-            Self::SignatureInvalid {
-                error,
-                fallback_hint,
-            } => match fallback_hint {
-                Some(hint) => write!(f, "Signature verification failed: {}. {}", error, hint),
-                None => write!(f, "Signature verification failed: {}", error),
-            },
-            Self::KeyMismatch {
-                core_key,
-                expected_key,
-            } => {
-                write!(
-                    f,
-                    "core.key ({}) does not match expected key ({})",
-                    core_key, expected_key
-                )
-            }
-            Self::Serialization(e) => write!(f, "Serialization error: {}", e),
-        }
-    }
-}
-
-impl std::error::Error for IngestError {}
-
-/// HTTP status code mapping for IngestError.
-impl IngestError {
-    pub fn status_code(&self) -> u16 {
-        match self {
-            Self::SchemaInvalid(_) | Self::SchemaUnknown(_) => 400,
-            Self::UriInvalid(_) | Self::HashInvalid(_) | Self::TimestampFuture(_) => 422,
-            Self::SignatureInvalid { .. } | Self::KeyMismatch { .. } => 422,
-            Self::KeyFetchFailed { .. } => 502,
-            Self::Serialization(_) => 500,
-        }
-    }
-
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::SchemaInvalid(_) | Self::SchemaUnknown(_) => "invalid_capsule",
-            Self::UriInvalid(_) => "uri_invalid",
-            Self::HashInvalid(_) => "hash_invalid",
-            Self::TimestampFuture(_) => "timestamp_future",
-            Self::KeyFetchFailed { .. } => "key_fetch_failed",
-            Self::SignatureInvalid { .. } | Self::KeyMismatch { .. } => "invalid_signature",
-            Self::Serialization(_) => "internal_error",
-        }
-    }
-}
-
-/// Validate schema, detect type, extract fields, verify signatures, check core.key.
-///
-/// This is the **single source of truth** for CMN payload verification.
-/// Both HTTP pulse and Nostr event processing call this function.
-pub async fn validate_and_verify(
-    payload: &Value,
-    cmn_cache: &CmnCache,
-    storage: &StorageBackend,
-    max_clock_skew_ms: u64,
-    max_taste_clock_skew_ms: u64,
-    debug: bool,
-) -> Result<VerifiedPulse, IngestError> {
-    // 1. Schema validation
-    let schema_type = substrate::validate_schema(payload)
-        .map_err(|e| IngestError::SchemaInvalid(e.to_string()))?;
-    let now_epoch_ms = crate::time::now_epoch_ms();
-
-    let parsed_payload = match schema_type {
-        substrate::SchemaType::Spore => {
-            let spore = substrate::decode_spore(payload)
-                .map_err(|e| IngestError::SchemaInvalid(format!("Typed decode failed: {}", e)))?;
-            substrate::validate_timestamp_not_future(
-                spore.timestamp_ms(),
-                now_epoch_ms,
-                max_clock_skew_ms,
-            )
-            .map_err(|e| IngestError::TimestampFuture(e.to_string()))?;
-            ParsedPayload::Spore(spore)
-        }
-        substrate::SchemaType::Mycelium => {
-            let mycelium = substrate::decode_mycelium(payload)
-                .map_err(|e| IngestError::SchemaInvalid(format!("Typed decode failed: {}", e)))?;
-            substrate::validate_timestamp_not_future(
-                mycelium.timestamp_ms(),
-                now_epoch_ms,
-                max_clock_skew_ms,
-            )
-            .map_err(|e| IngestError::TimestampFuture(e.to_string()))?;
-            ParsedPayload::Mycelium(mycelium)
-        }
-        substrate::SchemaType::Taste => {
-            let taste = substrate::decode_taste(payload)
-                .map_err(|e| IngestError::SchemaInvalid(format!("Typed decode failed: {}", e)))?;
-            substrate::validate_timestamp_not_future(
-                taste.timestamp_ms(),
-                now_epoch_ms,
-                max_taste_clock_skew_ms,
-            )
-            .map_err(|e| IngestError::TimestampFuture(e.to_string()))?;
-            ParsedPayload::Taste(taste)
-        }
-        substrate::SchemaType::Cmn | substrate::SchemaType::SporeCore => {
-            return Err(IngestError::SchemaUnknown(
-                "Unsupported content type".into(),
-            ));
-        }
-    };
-    let content_type = parsed_payload.content_type();
-    let parsed_uri = substrate::parse_uri(parsed_payload.uri())
-        .map_err(|e| IngestError::UriInvalid(e.to_string()))?;
-
-    let expected_kind = match schema_type {
-        substrate::SchemaType::Spore => substrate::CmnUriKind::Spore,
-        substrate::SchemaType::Mycelium => substrate::CmnUriKind::Mycelium,
-        substrate::SchemaType::Taste => substrate::CmnUriKind::Taste,
-        _ => {
-            return Err(IngestError::SchemaUnknown(
-                "Unsupported content type".into(),
-            ));
-        }
-    };
-    if parsed_uri.kind != expected_kind {
-        return Err(IngestError::UriInvalid(format!(
-            "URI kind {:?} does not match schema type {:?}",
-            parsed_uri.kind, schema_type
-        )));
-    }
-
-    let uri = parsed_payload.uri().to_string();
-    let domain = parsed_uri.domain.clone();
-    let hash = parsed_payload
-        .verified_uri_hash(parsed_uri.hash.as_deref())
-        .map_err(|e| IngestError::HashInvalid(e.to_string()))?;
-    let author_domain = parsed_payload.author_domain().to_string();
-
-    if matches!(
-        schema_type,
-        substrate::SchemaType::Mycelium | substrate::SchemaType::Taste
-    ) && parsed_uri.domain != author_domain
-    {
-        return Err(IngestError::UriInvalid(format!(
-            "Capsule URI domain '{}' does not match author domain '{}'",
-            parsed_uri.domain, author_domain
-        )));
-    }
-    let timestamp = parsed_payload.timestamp_ms();
-    let embedded_core_key = parsed_payload.embedded_core_key().map(str::to_string);
-    let spore_bonds = parsed_payload.spore_bonds();
-    let taste_target_uri = parsed_payload.taste_target_uri()?;
-
-    let (host_key, host_key_source, host_key_hint) =
-        resolve_key_with_override(&domain, cmn_cache, storage, debug).await?;
-
-    let (author_key, author_key_source, author_key_hint) =
-        if let Some(core_key) = embedded_core_key.as_deref() {
-            let (k, s, h) = resolve_confirmed_key_with_override(
-                &author_domain,
-                core_key,
-                timestamp,
-                cmn_cache,
-                storage,
-                debug,
-            )
-            .await?;
-            (Some(k), Some(s), h)
-        } else if author_domain != domain {
-            let (k, s, h) =
-                resolve_key_with_override(&author_domain, cmn_cache, storage, debug).await?;
-            (Some(k), Some(s), h)
-        } else {
-            (None, None, None)
-        };
-
-    let verify_result =
-        parsed_payload.verify_signatures(&host_key, author_key.as_deref().unwrap_or(&host_key));
-    if let Err(e) = verify_result {
-        let used_fallback = host_key_source.is_fallback()
-            || author_key_source.map(|s| s.is_fallback()).unwrap_or(false);
-        let fallback_hint = if used_fallback {
-            let mut parts = Vec::new();
-            if let Some(h) = host_key_hint.as_ref() {
-                parts.push(format!("host key fallback: {}", h));
-            }
-            if let Some(h) = author_key_hint.as_ref() {
-                parts.push(format!("author key fallback: {}", h));
-            }
-            Some(if parts.is_empty() {
-                "cached key fallback was used; domain may have rotated keys".into()
-            } else {
-                format!(
-                    "cached key fallback was used; domain may have rotated keys ({})",
-                    parts.join("; ")
-                )
+    fn bonds(&self) -> Vec<(String, String)> {
+        self.bonds
+            .iter()
+            .filter_map(|bond| {
+                let hash = bond.uri.require(DocumentKind::Spore.uri_kind()).ok()?;
+                Some((bond.relation.to_string(), hash.to_string()))
             })
-        } else {
-            None
+            .collect()
+    }
+}
+
+impl Indexed for MyceliumCore {
+    const KIND: DocumentKind = DocumentKind::Mycelium;
+}
+
+impl Indexed for TasteCore {
+    const KIND: DocumentKind = DocumentKind::Taste;
+
+    fn taste(&self) -> Option<TasteEntry> {
+        Some(TasteEntry {
+            target: taste_target(&self.target_uri),
+            taster: self.domain.to_string(),
+            verdict: substrate::Verdict {
+                verdict: self.verdict,
+                tasted_at_epoch_ms: self.tasted_at_epoch_ms,
+            },
+        })
+    }
+}
+
+/// A received document: the text as it is stored, and what it says.
+struct Received<'a> {
+    text: &'a str,
+    raw: Value,
+    channel: Channel,
+    received_at: u64,
+}
+
+impl Pipeline {
+    pub fn new(
+        storage: SharedStorage,
+        client: HttpClient,
+        config: &crate::config::AppConfig,
+        #[cfg(feature = "nostr")] nostr: Option<Arc<crate::nostr::NostrBridge>>,
+    ) -> Self {
+        Self {
+            domains: Domains::new(
+                storage.clone(),
+                client.clone(),
+                config.cache.cmn_ttl_s,
+                config.cache.max_cmn_bytes,
+            ),
+            storage,
+            client,
+            limits: Limits::new(config),
+            #[cfg(feature = "nostr")]
+            nostr,
+            sync_requested: Notify::new(),
+            index_requested: Arc::default(),
+        }
+    }
+
+    /// Notified when spores were queued for the search index.
+    pub fn index_requested(&self) -> Arc<Notify> {
+        self.index_requested.clone()
+    }
+
+    /// Take a document. `requested` is the URI by which it was asked for, if it was.
+    pub async fn ingest(
+        &self,
+        bytes: &[u8],
+        channel: Channel,
+        requested: Option<&CmnUri>,
+    ) -> Result<Receipt, IngestError> {
+        let received_at = now_epoch_ms();
+        let raw = parse_json(bytes)?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| IngestError::new("invalid_json", 400, e.to_string()))?;
+        let schema = SchemaType::of(&raw)?;
+        let received = Received {
+            text,
+            raw,
+            channel,
+            received_at,
         };
-        return Err(IngestError::SignatureInvalid {
-            error: e.to_string(),
-            fallback_hint,
-        });
+        let receipt = match schema {
+            SchemaType::Cmn => self.domain_entry(received).await,
+            SchemaType::Spore => self.capsule::<SporeCore>(received, requested).await,
+            SchemaType::Mycelium => self.capsule::<MyceliumCore>(received, requested).await,
+            SchemaType::Taste => self.capsule::<TasteCore>(received, requested).await,
+            other => Err(IngestError::new(
+                "schema_unknown",
+                400,
+                format!("{} documents are not exchanged", other.url()),
+            )),
+        }?;
+        if receipt.status == Status::Accepted {
+            info!(uri = %receipt.uri, channel = ?channel, "Document accepted");
+        }
+        Ok(receipt)
     }
 
-    // 8. core.key consistency check
-    if let Some(core_key) = embedded_core_key.as_deref() {
-        let expected = author_key.as_deref().unwrap_or(host_key.as_str());
-        if core_key != expected {
-            return Err(IngestError::KeyMismatch {
-                core_key: core_key.to_string(),
-                expected_key: expected.to_string(),
-            });
-        }
-    }
+    /// A `cmn.json` is a notice: what counts is what the domain serves. Only a notice
+    /// that is newer than the remembered state makes this node ask, so repeating an
+    /// old one costs nothing, and none keeps a later one from being processed.
+    async fn domain_entry(&self, received: Received<'_>) -> Result<Receipt, IngestError> {
+        let domain = received
+            .raw
+            .pointer("/core/domain")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let domain = Domain::parse(domain)?;
+        let offered = VerifiedDomain::verify(received.raw, &domain)?;
+        let uri = CmnUri::for_domain(domain.clone());
 
-    // 9. Serialize for storage
-    let data =
-        serde_json::to_vec(payload).map_err(|e| IngestError::Serialization(e.to_string()))?;
-
-    Ok(VerifiedPulse {
-        payload: payload.clone(),
-        data,
-        content_type,
-        domain,
-        author_domain,
-        uri,
-        hash,
-        timestamp,
-        host_key,
-        host_key_source,
-        host_key_hint,
-        author_key,
-        author_key_source,
-        author_key_hint,
-        spore_bonds,
-        taste_target_uri,
-    })
-}
-
-/// Resolve a domain key, respecting CMN_PUBLIC_KEY_OVERRIDE in debug mode.
-fn key_resolution_error(domain: &str, error: anyhow::Error) -> IngestError {
-    if error
-        .downcast_ref::<crate::cmn_cache::DomainVerificationFailure>()
-        .is_some()
-    {
-        IngestError::SignatureInvalid {
-            error: "Domain identity verification failed".to_string(),
-            fallback_hint: None,
-        }
-    } else {
-        IngestError::KeyFetchFailed {
-            domain: domain.to_string(),
-            error: error.to_string(),
-        }
-    }
-}
-
-async fn resolve_key_with_override(
-    domain: &str,
-    cmn_cache: &CmnCache,
-    storage: &StorageBackend,
-    debug: bool,
-) -> Result<(String, KeySource, Option<String>), IngestError> {
-    if debug {
-        if let Ok(pk) = std::env::var("CMN_PUBLIC_KEY_OVERRIDE") {
-            warn!("Using CMN_PUBLIC_KEY_OVERRIDE (debug mode)");
-            return Ok((pk, KeySource::Override, None));
-        }
-    } else if std::env::var("CMN_PUBLIC_KEY_OVERRIDE").is_ok() {
-        warn!("CMN_PUBLIC_KEY_OVERRIDE is set but ignored (debug=false)");
-    }
-
-    let ResolvedKey { key, source, hint } = cmn_cache
-        .resolve_key(domain, storage)
-        .await
-        .map_err(|error| key_resolution_error(domain, error))?;
-
-    Ok((key, source, hint))
-}
-
-/// Confirm an embedded core key against its author domain.
-async fn resolve_confirmed_key_with_override(
-    domain: &str,
-    key: &str,
-    signed_at_epoch_ms: u64,
-    cmn_cache: &CmnCache,
-    storage: &StorageBackend,
-    debug: bool,
-) -> Result<(String, KeySource, Option<String>), IngestError> {
-    if debug {
-        if let Ok(pk) = std::env::var("CMN_PUBLIC_KEY_OVERRIDE") {
-            warn!("Using CMN_PUBLIC_KEY_OVERRIDE (debug mode)");
-            if pk == key {
-                return Ok((pk, KeySource::Override, None));
+        let mut held = self.domains.hold(&domain).await?;
+        let (offered_pin, transition) =
+            DomainStatePin::advance(held.record.pin.as_ref(), &offered, DEFAULT_MAX_SERIAL_JUMP)?;
+        let mut status = Status::Duplicate;
+        if transition != PinTransition::Unchanged {
+            let live = held.refresh(received.received_at).await?;
+            if held.record.pin.as_ref() != Some(&offered_pin) && live.serial() <= offered.serial() {
+                return Err(IngestError::new(
+                    "cmn_not_live",
+                    502,
+                    format!("{domain} serves serial {}", live.serial()),
+                ));
             }
-            return Err(IngestError::KeyMismatch {
-                core_key: key.to_string(),
-                expected_key: pk,
-            });
+            status = Status::Accepted;
         }
-    } else if std::env::var("CMN_PUBLIC_KEY_OVERRIDE").is_ok() {
-        warn!("CMN_PUBLIC_KEY_OVERRIDE is set but ignored (debug=false)");
+        // A repeated notice must not cut short the wait after a failure.
+        let pending = held.record.pin.as_ref().map(|pin| pin.serial)
+            > Some(held.record.applied_serial)
+            && (status == Status::Accepted || held.record.sync_at_epoch_ms.is_none());
+        if pending {
+            self.request_sync(&mut held).await?;
+        }
+        Ok(Receipt { status, uri })
     }
 
-    let ResolvedKey { key, source, hint } = cmn_cache
-        .resolve_confirmed_key(domain, key, signed_at_epoch_ms, storage)
-        .await
-        .map_err(|error| key_resolution_error(domain, error))?;
+    async fn capsule<C: Indexed>(
+        &self,
+        received: Received<'_>,
+        requested: Option<&CmnUri>,
+    ) -> Result<Receipt, IngestError> {
+        let Received {
+            text,
+            raw,
+            channel,
+            received_at,
+        } = received;
+        let checked = CheckedCapsule::<C>::check(raw, requested)?;
+        let document = checked.document();
+        let uri = document.uri().clone();
+        let hash = uri.require(C::URI_KIND)?.clone();
+        self.check_time(document.core())?;
 
-    Ok((key, source, hint))
-}
-
-/// Options controlling post-storage side effects.
-pub struct StoreOptions {
-    /// Forward to Nostr relays (false when source IS Nostr, to prevent loops).
-    pub forward_nostr: bool,
-}
-
-/// Store a verified pulse payload by content type.
-///
-/// Handles spore bond extraction, mycelium hash verification + version check,
-/// taste normalization, and triggers side effects (Nostr forward, search index, graph update).
-pub async fn store(
-    state: &AppState,
-    pulse: &VerifiedPulse,
-    opts: &StoreOptions,
-) -> std::result::Result<&'static str, StoreError> {
-    match pulse.content_type {
-        "spore" => store_spore(state, pulse, opts).await,
-        "mycelium" => store_mycelium(state, pulse, opts).await,
-        "taste" => store_taste(state, pulse).await,
-        _ => Err(StoreError::Internal(anyhow::anyhow!(
-            "Unknown content type: {}",
-            pulse.content_type
-        ))),
-    }
-}
-
-async fn store_spore(
-    state: &AppState,
-    pulse: &VerifiedPulse,
-    opts: &StoreOptions,
-) -> std::result::Result<&'static str, StoreError> {
-    let hash = pulse
-        .hash
-        .as_deref()
-        .ok_or_else(|| StoreError::Internal(anyhow::anyhow!("Spore hash is required")))?;
-
-    let bonds = pulse.spore_bonds.clone();
-
-    let save_result = state
-        .storage
-        .save_spore(hash, &pulse.domain, &pulse.data, &bonds)
-        .await?;
-
-    let action = match save_result {
-        crate::storage::SaveSporeResult::Indexed => "indexed",
-        crate::storage::SaveSporeResult::Replicated => "replicated",
-        // Duplicate is a success (not an error): content already indexed, skip all
-        // side effects (Nostr forwarding, search indexing, graph updates).
-        crate::storage::SaveSporeResult::Duplicate => return Ok("duplicate"),
-    };
-
-    // Side effects (only for new content)
-    #[cfg(feature = "nostr")]
-    if opts.forward_nostr
-        && let Some(ref relay_state) = state.nostr_relay
-        && let Err(e) = relay_state.bridge.forward_pulse(&pulse.payload).await
-    {
-        warn!(error = %e, "Failed to forward spore pulse to Nostr");
-    }
-
-    #[cfg(feature = "ruvector")]
-    if let Some(ref search) = state.search {
-        use crate::search::Search;
-        if let Err(e) = search
-            .index_spore(&pulse.domain, hash, &pulse.payload)
-            .await
-        {
-            warn!(error = %e, "Search indexing failed for spore");
-        }
-    }
-
-    #[cfg(feature = "ruvector")]
-    if let Some(ref graph) = state.graph {
-        if let Err(e) = graph.add_spore(hash, &pulse.domain) {
-            warn!(error = %e, "Graph add_spore failed");
-        }
-        if !bonds.is_empty() {
-            // Spawn graph relationship indexing in background to avoid blocking the pulse
-            // response when the embedding API is slow.
-            let graph = graph.clone();
-            let hash = hash.to_string();
-            let bonds = bonds.clone();
-            tokio::spawn(async move {
-                if let Err(e) = graph.add_relationship(&hash, &bonds).await {
-                    warn!(error = %e, "Graph indexing failed for spore");
-                }
-            });
-        }
-    }
-
-    // Suppress unused variable warnings when features are disabled
-    let _ = opts;
-
-    info!(uri = %pulse.uri, action = %action, "Ingested spore");
-    Ok(action)
-}
-
-async fn store_mycelium(
-    state: &AppState,
-    pulse: &VerifiedPulse,
-    opts: &StoreOptions,
-) -> std::result::Result<&'static str, StoreError> {
-    let hash = pulse
-        .hash
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("Expected verified mycelium URI hash"))?;
-
-    // Version check: only accept strictly newer timestamps.
-    // Same semantics as crawler::crawl_domain_inner, but returns 409 instead of silent skip.
-    let is_update = if let Some(cached_data) = state.storage.get_mycelium(&pulse.domain).await? {
-        let cached: substrate::Mycelium =
-            serde_json::from_slice(&cached_data).map_err(anyhow::Error::from)?;
-        let cached_ts = cached.capsule.core.updated_at_epoch_ms;
-        if substrate::compare_version_timestamps(pulse.timestamp, cached_ts)
-            != substrate::VersionOrder::Newer
-        {
-            spawn_missing_spore_crawl(state, &pulse.domain);
-            return Err(StoreError::VersionNotNewer {
-                incoming_timestamp_epoch_ms: pulse.timestamp,
-                cached_timestamp_epoch_ms: cached_ts,
-            });
-        }
-        true
-    } else {
-        false
-    };
-
-    state
-        .storage
-        .save_mycelium(&pulse.domain, &pulse.data, &pulse.host_key, &hash)
-        .await?;
-
-    #[cfg(feature = "nostr")]
-    if opts.forward_nostr
-        && let Some(ref relay_state) = state.nostr_relay
-        && let Err(e) = relay_state.bridge.forward_pulse(&pulse.payload).await
-    {
-        warn!(error = %e, "Failed to forward mycelium pulse to Nostr");
-    }
-
-    // Suppress unused variable warnings when features are disabled
-    let _ = opts;
-
-    spawn_missing_spore_crawl(state, &pulse.domain);
-
-    let action = if is_update { "updated" } else { "indexed" };
-    info!(uri = %pulse.uri, action = %action, "Ingested mycelium");
-    Ok(action)
-}
-
-fn spawn_missing_spore_crawl(state: &AppState, domain: &str) {
-    let crawler = state.crawler.clone();
-    let domain = domain.to_string();
-    tokio::spawn(async move {
-        let span = info_span!("post_pulse_crawl", domain = %domain);
-        async {
-            if let Err(error) = crawler.crawl_missing_spores(&domain).await {
-                warn!(error = %error, "Post-pulse spore crawl failed");
-            }
-        }
-        .instrument(span)
-        .await;
-    });
-}
-
-async fn store_taste(
-    state: &AppState,
-    pulse: &VerifiedPulse,
-) -> std::result::Result<&'static str, StoreError> {
-    let target_uri = pulse
-        .taste_target_uri
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Expected normalized taste target_uri"))?;
-
-    state
-        .storage
-        .save_taste(target_uri, &pulse.author_domain, &pulse.data)
-        .await?;
-
-    // Index taste by its own content hash for GET /synapse/taste/:hash lookups
-    if let Some(ref taste_hash) = pulse.hash
-        && let Err(e) = state
+        let stored = self
             .storage
-            .save_taste_index(taste_hash, &pulse.data)
-            .await
-    {
-        warn!(error = %e, "Failed to index taste by hash");
+            .document_at(C::KIND, &hash, uri.domain())
+            .await?;
+        if let Some(stored) = &stored {
+            if parse_json(stored.as_bytes())? == *document.raw() {
+                return Ok(Receipt {
+                    status: Status::Duplicate,
+                    uri,
+                });
+            }
+            // Capsules of one object carry no order, so the host's own copy decides.
+            if channel != Channel::Crawl {
+                self.confirm(checked, received_at).await?;
+                return Box::pin(self.fetch(&uri)).await;
+            }
+        }
+
+        let verified = self.confirm(checked, received_at).await?;
+        if C::KIND == DocumentKind::Mycelium && !verified.document().is_replicate() {
+            self.own_mycelium(&verified, text, channel, received_at)
+                .await?;
+        } else {
+            self.store(&verified, text).await?;
+        }
+        if C::KIND == DocumentKind::Spore {
+            self.list_new_spore(uri.domain(), &hash, &verified).await?;
+        }
+
+        #[cfg(feature = "nostr")]
+        if channel == Channel::Pulse
+            && let Some(nostr) = &self.nostr
+            && let Err(error) = nostr.publish(C::KIND, &uri, text).await
+        {
+            warn!(error = %error, uri = %uri, "Failed to publish a pulse to Nostr");
+        }
+        Ok(Receipt {
+            status: Status::Accepted,
+            uri,
+        })
     }
 
-    info!(uri = %pulse.uri, target_uri = %target_uri, "Ingested taste");
-    Ok("indexed")
+    fn check_time<C: Indexed>(&self, core: &C) -> Result<(), IngestError> {
+        let max_skew_ms = match C::KIND {
+            DocumentKind::Taste => self.limits.max_taste_skew_ms,
+            _ => self.limits.max_skew_ms,
+        };
+        Ok(check_not_in_future(
+            core.declared_at_epoch_ms(),
+            now_epoch_ms(),
+            max_skew_ms,
+        )?)
+    }
+
+    /// Confirm the keys of author and host with what their domains publish. A key
+    /// that the remembered state does not have may be new, so the domain is asked.
+    async fn confirm<C: Core>(
+        &self,
+        checked: CheckedCapsule<C>,
+        received_at: u64,
+    ) -> Result<VerifiedCapsule<C>, IngestError> {
+        match self
+            .confirm_since(&checked, self.domains.recent().min(received_at))
+            .await
+        {
+            Err(error) if error.is_about_keys() => self.confirm_since(&checked, received_at).await,
+            result => result,
+        }
+    }
+
+    async fn confirm_since<C: Core>(
+        &self,
+        checked: &CheckedCapsule<C>,
+        not_before: u64,
+    ) -> Result<VerifiedCapsule<C>, IngestError> {
+        let document = checked.document();
+        let core = document.core();
+        let host = self
+            .domains
+            .state(document.uri().domain(), not_before)
+            .await?;
+        let author = if document.is_replicate() {
+            // The object may outlive its author's server.
+            self.domains
+                .state_or_remembered(core.domain(), not_before)
+                .await?
+                .key_evidence(core.key())?
+        } else {
+            host.key_evidence(core.key())?
+        };
+        confirm_with(checked.clone(), &author, &host)
+    }
+
+    async fn store<C: Indexed>(
+        &self,
+        verified: &VerifiedCapsule<C>,
+        text: &str,
+    ) -> Result<(), IngestError> {
+        let document = verified.document();
+        let core = document.core();
+        let hash = document.uri().require(C::URI_KIND)?;
+        if let Some(other) = self.storage.document(C::KIND, hash).await? {
+            let other = parse_json(other.as_bytes())?;
+            let core_of = |raw: &Value| raw.pointer("/capsule/core").map(canonical_json);
+            if core_of(&other).transpose()? != core_of(document.raw()).transpose()? {
+                return Err(IngestError::new(
+                    ErrorCode::UriHashMismatch.as_str(),
+                    409,
+                    format!("two cores claim {hash}"),
+                ));
+            }
+        }
+        Ok(self
+            .storage
+            .put_document(&NewDocument {
+                kind: C::KIND,
+                hash,
+                host: document.uri().domain(),
+                author: core.domain(),
+                text,
+                bonds: &core.bonds(),
+                taste: core.taste(),
+            })
+            .await?)
+    }
+
+    /// A spore published after the domain's current mycelium is listed until the next
+    /// one arrives. An older one was left out on purpose.
+    async fn list_new_spore<C: Core>(
+        &self,
+        host: &Domain,
+        hash: &str,
+        verified: &VerifiedCapsule<C>,
+    ) -> Result<(), IngestError> {
+        let held = self.domains.hold(host).await?;
+        let listed = self.storage.listing_domains(hash).await?;
+        let is_new = held.record.mycelium.as_ref().is_none_or(|current| {
+            verified.document().core().declared_at_epoch_ms() > current.updated_at_epoch_ms
+        });
+        if is_new || listed.iter().any(|domain| *domain == **host) {
+            self.storage.list_spore(host, hash).await?;
+            self.index_requested.notify_one();
+        }
+        Ok(())
+    }
+
+    /// A mycelium at its own domain can become current.
+    async fn own_mycelium<C: Indexed>(
+        &self,
+        verified: &VerifiedCapsule<C>,
+        text: &str,
+        channel: Channel,
+        received_at: u64,
+    ) -> Result<(), IngestError> {
+        let uri = verified.document().uri();
+        let hash = uri.require(C::URI_KIND)?;
+        let updated_at = verified.document().core().declared_at_epoch_ms();
+        let mut held = self.domains.hold(uri.domain()).await?;
+
+        let order = |held: &HeldDomain<'_>| {
+            let Some(current) = &held.record.mycelium else {
+                return Ok(MyceliumOrder::Newer);
+            };
+            let current_hash = substrate::Hash::parse(&current.hash)?;
+            Ok::<_, IngestError>(MyceliumOrder::of(
+                (&current_hash, current.updated_at_epoch_ms),
+                (hash, updated_at),
+            ))
+        };
+        // Before anything replaces what a cmn.json named, the domain is asked again.
+        let state = if channel != Channel::Crawl && order(&held)? == MyceliumOrder::Newer {
+            held.refresh(received_at).await?
+        } else {
+            held.state()?.ok_or_else(|| {
+                IngestError::new("cmn_fetch_failed", 502, "the domain has no known state")
+            })?
+        };
+        let pending = state.serial() > held.record.applied_serial;
+        let named = state.core().mycelium_hash() == Some(hash);
+        if pending && !named {
+            self.apply_named(&mut held, &state).await?;
+        }
+        if !(pending && named) {
+            match order(&held)? {
+                MyceliumOrder::Newer => {}
+                MyceliumOrder::Duplicate => return self.store(verified, text).await,
+                MyceliumOrder::Conflict => {
+                    return Err(IngestError::new(
+                        "mycelium_conflict",
+                        409,
+                        format!("{uri} has the time of another current mycelium"),
+                    ));
+                }
+                MyceliumOrder::Stale => {
+                    return Err(IngestError::new(
+                        "mycelium_stale",
+                        409,
+                        format!("{uri} is older than the current mycelium"),
+                    ));
+                }
+            }
+        }
+        self.store(verified, text).await?;
+        self.make_current(&mut held, &state, hash, text).await?;
+        self.request_sync(&mut held).await
+    }
+
+    /// Make the mycelium that a new `cmn.json` names current, whatever its time.
+    /// Without a new `cmn.json`, nothing changes.
+    pub(crate) async fn apply_named(
+        &self,
+        held: &mut HeldDomain<'_>,
+        state: &VerifiedDomain,
+    ) -> Result<(), IngestError> {
+        if state.serial() <= held.record.applied_serial {
+            return Ok(());
+        }
+        let Some(hash) = state.core().mycelium_hash() else {
+            held.record.applied_serial = state.serial();
+            return held.save().await;
+        };
+        let stored = self
+            .storage
+            .document_at(DocumentKind::Mycelium, hash, state.domain())
+            .await?;
+        let text = match stored {
+            Some(text) => text,
+            None => {
+                let uri = CmnUri::mycelium(state.domain().clone(), hash.clone());
+                let bytes = self
+                    .fetch_bytes(state, &uri, DocumentKind::Mycelium)
+                    .await?;
+                let checked =
+                    CheckedCapsule::<MyceliumCore>::check(parse_json(&bytes)?, Some(&uri))?;
+                self.check_time(checked.document().core())?;
+                // Refuses the mycelium of another domain too: its key is not here.
+                let author = state.key_evidence(checked.document().core().key())?;
+                let verified = confirm_with(checked, &author, state)?;
+                let text = String::from_utf8(bytes).map_err(anyhow::Error::from)?;
+                self.store(&verified, &text).await?;
+                text
+            }
+        };
+        self.make_current(held, state, hash, &text).await
+    }
+
+    async fn make_current(
+        &self,
+        held: &mut HeldDomain<'_>,
+        state: &VerifiedDomain,
+        hash: &str,
+        text: &str,
+    ) -> Result<(), IngestError> {
+        let core = mycelium_core(text)?;
+        held.record.mycelium = Some(CurrentMycelium {
+            hash: hash.to_owned(),
+            updated_at_epoch_ms: core.updated_at_epoch_ms,
+        });
+        held.record.applied_serial = state.serial();
+        let spores: Vec<String> = core
+            .spores
+            .iter()
+            .map(|spore| spore.hash.to_string())
+            .collect();
+        self.storage.apply_mycelium(&held.record, &spores).await?;
+        self.index_requested.notify_one();
+        Ok(())
+    }
+
+    /// Have the crawler fetch what the domain lists and this node does not have.
+    async fn request_sync(&self, held: &mut HeldDomain<'_>) -> Result<(), IngestError> {
+        held.record.sync_at_epoch_ms = Some(now_epoch_ms());
+        held.record.sync_failures = 0;
+        held.save().await?;
+        self.sync_requested.notify_one();
+        Ok(())
+    }
+}
+
+fn confirm_with<C: Core>(
+    checked: CheckedCapsule<C>,
+    author: &KeyEvidence,
+    host: &VerifiedDomain,
+) -> Result<VerifiedCapsule<C>, IngestError> {
+    let host = host.host_evidence(&checked)?;
+    Ok(checked.confirm(author, &host)?)
+}
+
+/// The core of a stored mycelium.
+pub(crate) fn mycelium_core(text: &str) -> Result<MyceliumCore, IngestError> {
+    core_of(text)
+}
+
+/// The core of a stored document, which was verified when it was stored.
+pub(crate) fn core_of<C: Core>(text: &str) -> Result<C, IngestError> {
+    let raw = parse_json(text.as_bytes())?;
+    let core = raw.pointer("/capsule/core").cloned().unwrap_or_default();
+    Ok(serde_json::from_value(core).map_err(anyhow::Error::from)?)
 }

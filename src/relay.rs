@@ -1,49 +1,35 @@
-//! CMN-only Nostr relay (NIP-01 minimal implementation).
+//! A Nostr relay for CMN events (NIP-01).
 //!
-//! Accepts WebSocket connections and serves CMN events (kind 30078).
-//! Only stores/forwards events tagged with "cmn-spore", "cmn-mycelium", or "cmn-taste".
-//!
-//! Implements the minimum NIP-01 protocol:
-//! - EVENT: Store event (if valid CMN event) + broadcast to subscribers
-//! - REQ: Subscribe with filters + send matching stored events + EOSE
-//! - CLOSE: Remove subscription
+//! - `EVENT`: verify the document, keep the event, and pass it to subscribers.
+//! - `REQ`: subscribe with one or more filters, starting with the newest matches.
+//! - `CLOSE`: end a subscription.
 
+use crate::ingest::Pipeline;
 use crate::nostr::NostrBridge;
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
 use nostr_sdk::prelude::*;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast, mpsc};
 use tracing::warn;
 
-/// Relay state shared across WebSocket connections.
-pub struct RelayState {
-    /// Broadcast channel for new events
-    pub event_tx: broadcast::Sender<Event>,
-    /// Reference to the NostrBridge (for shared event storage)
-    pub bridge: Arc<NostrBridge>,
-    /// Maximum body bytes for pulse processing
-    pub max_body_bytes: usize,
-    /// Lazy reference to AppState (set after AppState is constructed)
-    pub app_state: std::sync::OnceLock<Arc<crate::handlers::AppState>>,
-}
-
-/// Extended filter that wraps nostr-sdk's Filter with multi-letter tag support.
-/// NIP-01 only defines single-letter tag filters (#d, #t, #e, #p, etc.), but CMN
-/// events carry multi-letter tags (domain, uri, hash) that clients may want to filter.
+/// A NIP-01 filter that also takes the longer tag names of CMN events:
+/// `#domain`, `#uri`, and `#hash`.
 #[derive(Clone)]
 struct CmnFilter {
-    inner: Filter,
-    /// Multi-letter tag filters (e.g. "domain" -> ["example.com"])
-    multi_letter_tags: HashMap<String, Vec<String>>,
+    standard: Filter,
+    tags: Vec<(String, Vec<String>)>,
 }
+
+type Filters = Vec<CmnFilter>;
 
 /// Bound each connection independently; history sends wait only after releasing storage locks.
 pub const DEFAULT_HISTORY_LIMIT: usize = 256;
 pub const MAX_HISTORY_LIMIT: usize = 1024;
 pub const MAX_SUBSCRIPTIONS: usize = 32;
+const MAX_FILTERS: usize = 16;
 const SEND_QUEUE_CAPACITY: usize = 64;
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -56,7 +42,7 @@ async fn send_message(sender: &mpsc::Sender<String>, message: Value) -> bool {
 
 async fn forward_events(
     mut events: broadcast::Receiver<Event>,
-    subscriptions: Arc<RwLock<HashMap<String, CmnFilter>>>,
+    subscriptions: Arc<RwLock<HashMap<String, Filters>>>,
     sender: mpsc::Sender<String>,
     stop: tokio::sync::watch::Sender<bool>,
 ) {
@@ -67,7 +53,7 @@ async fn forward_events(
                     let subscriptions = subscriptions.read().await;
                     subscriptions
                         .iter()
-                        .filter(|(_, filter)| event_matches_filter(&event, filter))
+                        .filter(|(_, filters)| matches_any(&event, filters))
                         .map(|(id, _)| id.clone())
                         .collect()
                 };
@@ -98,7 +84,7 @@ async fn forward_events(
 }
 
 /// Handle a single WebSocket connection as a NIP-01 relay.
-pub async fn handle_connection(ws: WebSocket, state: Arc<RelayState>) {
+pub async fn handle_connection(ws: WebSocket, bridge: Arc<NostrBridge>, pipeline: Arc<Pipeline>) {
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (send_tx, mut send_rx) = mpsc::channel::<String>(SEND_QUEUE_CAPACITY);
     let (stop_tx, mut writer_stop) = tokio::sync::watch::channel(false);
@@ -122,10 +108,10 @@ pub async fn handle_connection(ws: WebSocket, state: Arc<RelayState>) {
             }
         }
     });
-    let subscriptions: Arc<RwLock<HashMap<String, CmnFilter>>> =
+    let subscriptions: Arc<RwLock<HashMap<String, Filters>>> =
         Arc::new(RwLock::new(HashMap::new()));
     let forward_handle = tokio::spawn(forward_events(
-        state.event_tx.subscribe(),
+        bridge.subscribe(),
         subscriptions.clone(),
         send_tx.clone(),
         stop_tx.clone(),
@@ -157,7 +143,7 @@ pub async fn handle_connection(ws: WebSocket, state: Arc<RelayState>) {
         };
         match array.first().and_then(Value::as_str) {
             Some("EVENT") if array.len() >= 2 => {
-                let acknowledgement = handle_event(&array[1], &state).await;
+                let acknowledgement = handle_event(&array[1], &bridge, &pipeline).await;
                 if !send_message(&send_tx, acknowledgement).await {
                     break;
                 }
@@ -177,11 +163,25 @@ pub async fn handle_connection(ws: WebSocket, state: Arc<RelayState>) {
                     }
                     continue;
                 }
-                let filter = parse_filter(&array[2]);
+                let parsed: Option<Filters> = array[2..].iter().map(parse_filter).collect();
+                let refusal = match &parsed {
+                    None => Some("invalid: malformed filter"),
+                    Some(filters) if filters.len() > MAX_FILTERS => {
+                        Some("restricted: too many filters")
+                    }
+                    Some(_) => None,
+                };
+                if let Some(reason) = refusal {
+                    if !send_message(&send_tx, serde_json::json!(["CLOSED", id, reason])).await {
+                        break;
+                    }
+                    continue;
+                }
+                let filters = parsed.unwrap_or_default();
                 let accepted = {
                     let mut subscriptions = subscriptions.write().await;
                     if subscriptions.contains_key(id) || subscriptions.len() < MAX_SUBSCRIPTIONS {
-                        subscriptions.insert(id.to_string(), filter.clone());
+                        subscriptions.insert(id.to_string(), filters.clone());
                         true
                     } else {
                         false
@@ -198,22 +198,7 @@ pub async fn handle_connection(ws: WebSocket, state: Arc<RelayState>) {
                     }
                     continue;
                 }
-                let events_lock = state.bridge.events();
-                let history: Vec<Event> = {
-                    let events = events_lock.read().await;
-                    events
-                        .iter()
-                        .filter(|event| event_matches_filter(event, &filter))
-                        .take(
-                            filter
-                                .inner
-                                .limit
-                                .unwrap_or(DEFAULT_HISTORY_LIMIT)
-                                .min(MAX_HISTORY_LIMIT),
-                        )
-                        .cloned()
-                        .collect()
-                };
+                let history = stored_events(&bridge, &filters).await;
                 let mut sent = true;
                 for event in history {
                     if !send_message(&send_tx, serde_json::json!(["EVENT", id, event])).await {
@@ -243,172 +228,88 @@ pub async fn handle_connection(ws: WebSocket, state: Arc<RelayState>) {
     }
 }
 
-/// Return a NIP-01 acknowledgement for every event, without exposing verifier error text.
-async fn handle_event(event_json: &Value, state: &RelayState) -> Value {
-    let id = event_json.get("id").and_then(Value::as_str).unwrap_or("");
-    let acknowledgement = |accepted, reason| serde_json::json!(["OK", id, accepted, reason]);
-    let event = match Event::from_json(event_json.to_string()) {
-        Ok(event) => event,
-        Err(_) => return acknowledgement(false, "invalid: malformed Nostr event"),
+/// Answer an event with an acknowledgement that does not quote the verifier.
+async fn handle_event(event: &Value, bridge: &NostrBridge, pipeline: &Pipeline) -> Value {
+    let id = event.get("id").and_then(Value::as_str).unwrap_or("");
+    let acknowledge = |accepted, reason| serde_json::json!(["OK", id, accepted, reason]);
+    let Ok(event) = Event::from_json(event.to_string()) else {
+        return acknowledge(false, "invalid: malformed Nostr event");
     };
-    let Some(app_state) = state.app_state.get() else {
-        return acknowledgement(false, "error: CMN verifier unavailable; retry later");
-    };
-    if let Err(error) = crate::nostr::process_cmn_event_from_relay(
-        &event,
-        app_state,
-        state.max_body_bytes,
-        app_state.config.pulse.max_clock_skew_s * 1000,
-        app_state.config.pulse.max_taste_clock_skew_s * 1000,
-    )
-    .await
-    {
-        warn!(error = %error, "Rejected relay event before caching");
-        let reason = if error
-            .downcast_ref::<crate::ingest::IngestError>()
-            .is_some_and(|error| {
-                matches!(
-                    error,
-                    crate::ingest::IngestError::KeyFetchFailed { .. }
-                        | crate::ingest::IngestError::SignatureInvalid {
-                            fallback_hint: Some(_),
-                            ..
-                        }
-                )
-            }) {
-            "error: domain verification unavailable; retry later"
-        } else if error.downcast_ref::<crate::ingest::StoreError>().is_some() {
-            "error: CMN storage unavailable; retry later"
-        } else {
-            "invalid: CMN verification failed"
-        };
-        return acknowledgement(false, reason);
-    }
-    match state.bridge.store_event(&event).await {
-        Ok(true) => {
-            let _ = state.event_tx.send(event);
-            acknowledgement(true, "")
-        }
-        Ok(false) => acknowledgement(true, "duplicate: already stored"),
+    match bridge.receive(&event, pipeline).await {
+        Ok(true) => acknowledge(true, ""),
+        Ok(false) => acknowledge(true, "duplicate: already stored"),
         Err(error) => {
-            warn!(error = %error, "Failed to persist verified relay event");
-            acknowledgement(false, "error: relay storage unavailable; retry later")
+            warn!(error = %error, "Refused a relay event");
+            acknowledge(
+                false,
+                match (error.http_status(), error.is_retryable()) {
+                    (500, _) => "error: storage unavailable; retry later",
+                    (_, true) => "error: domain verification unavailable; retry later",
+                    (409, _) => "invalid: replaced by a newer document",
+                    _ => "invalid: CMN verification failed",
+                },
+            )
         }
     }
 }
 
-/// Parse a NIP-01 filter from JSON.
-///
-/// Handles standard single-letter tag filters (#d, #t, #e, #p) via nostr-sdk's Filter,
-/// and CMN-specific multi-letter tag filters (#domain, #uri, #hash) via CmnFilter.
-fn parse_filter(filter_json: &Value) -> CmnFilter {
-    let mut filter = Filter::new();
-    let mut multi_letter_tags: HashMap<String, Vec<String>> = HashMap::new();
-
-    if let Some(kinds) = filter_json.get("kinds").and_then(|k| k.as_array()) {
-        for kind in kinds {
-            if let Some(k) = kind.as_u64() {
-                filter = filter.kind(Kind::Custom(k as u16));
-            }
-        }
+/// Matches of all filters, each with its own limit, newest first and without repeats.
+async fn stored_events(bridge: &NostrBridge, filters: &[CmnFilter]) -> Vec<Event> {
+    let mut seen = HashSet::new();
+    let mut events = Vec::new();
+    for filter in filters {
+        let limit = filter
+            .standard
+            .limit
+            .unwrap_or(DEFAULT_HISTORY_LIMIT)
+            .min(MAX_HISTORY_LIMIT);
+        events.extend(
+            bridge
+                .history(limit, |event| filter.matches(event))
+                .await
+                .into_iter()
+                .filter(|event| seen.insert(event.id)),
+        );
     }
+    events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+    events.truncate(MAX_HISTORY_LIMIT);
+    events
+}
 
-    // Handle generic #<tag> filters
-    if let Some(obj) = filter_json.as_object() {
-        for (key, values) in obj {
-            if let Some(tag_name) = key.strip_prefix('#') {
-                let str_values: Vec<String> = values
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                if str_values.is_empty() {
-                    continue;
-                }
-
-                // Single-character tags go into nostr-sdk Filter (NIP-01 standard)
-                if tag_name.len() == 1 {
-                    if let Some(ch) = tag_name.chars().next()
-                        && let Ok(slt) = SingleLetterTag::from_char(ch)
-                    {
-                        filter = filter.custom_tags(slt, str_values);
-                    }
-                } else {
-                    // Multi-letter tags (domain, uri, hash) — CMN extension
-                    multi_letter_tags.insert(tag_name.to_string(), str_values);
-                }
-            }
-        }
+/// `None` if the filter is malformed. A client must not get more than it asked for.
+fn parse_filter(filter: &Value) -> Option<CmnFilter> {
+    let mut standard = filter.as_object()?.clone();
+    let long_names: Vec<String> = standard
+        .keys()
+        .filter(|key| key.starts_with('#') && key.chars().count() > 2)
+        .cloned()
+        .collect();
+    let mut tags = Vec::new();
+    for key in long_names {
+        let values = standard.remove(&key)?;
+        let values = serde_json::from_value(values).ok()?;
+        tags.push((key.trim_start_matches('#').to_owned(), values));
     }
+    Some(CmnFilter {
+        standard: Filter::from_json(Value::Object(standard).to_string()).ok()?,
+        tags,
+    })
+}
 
-    // Handle since/until
-    if let Some(since) = filter_json.get("since").and_then(|s| s.as_u64()) {
-        filter = filter.since(Timestamp::from(since));
-    }
-    if let Some(until) = filter_json.get("until").and_then(|u| u.as_u64()) {
-        filter = filter.until(Timestamp::from(until));
-    }
-
-    // Handle limit
-    if let Some(limit) = filter_json.get("limit").and_then(|l| l.as_u64()) {
-        filter = filter.limit(limit as usize);
-    }
-
-    CmnFilter {
-        inner: filter,
-        multi_letter_tags,
+impl CmnFilter {
+    fn matches(&self, event: &Event) -> bool {
+        self.standard.match_event(event, MatchEventOptions::new())
+            && self.tags.iter().all(|(name, values)| {
+                event.tags.iter().any(|tag| {
+                    matches!(tag.as_slice(), [found, value, ..]
+                        if found == name && values.contains(value))
+                })
+            })
     }
 }
 
-/// Check if an event matches a CmnFilter.
-fn event_matches_filter(event: &Event, filter: &CmnFilter) -> bool {
-    // Kind check
-    if let Some(kinds) = &filter.inner.kinds
-        && !kinds.contains(&event.kind)
-    {
-        return false;
-    }
-
-    // Timestamp checks (NIP-01: since/until)
-    if let Some(since) = filter.inner.since
-        && event.created_at < since
-    {
-        return false;
-    }
-    if let Some(until) = filter.inner.until
-        && event.created_at > until
-    {
-        return false;
-    }
-
-    // Single-letter tag check (NIP-01 standard: #t, #d, #e, #p, etc.)
-    for (tag_key, tag_values) in &filter.inner.generic_tags {
-        let key_str: String = tag_key.to_string();
-        let event_has_match = event.tags.iter().any(|etag| {
-            let tv: Vec<String> = etag.clone().to_vec();
-            tv.len() >= 2 && tv[0] == key_str && tag_values.iter().any(|v: &String| tv[1] == *v)
-        });
-        if !event_has_match {
-            return false;
-        }
-    }
-
-    // Multi-letter tag check (CMN extension: #domain, #uri, #hash)
-    for (tag_name, tag_values) in &filter.multi_letter_tags {
-        let event_has_match = event.tags.iter().any(|etag| {
-            let tv: Vec<String> = etag.clone().to_vec();
-            tv.len() >= 2 && tv[0] == *tag_name && tag_values.iter().any(|v| tv[1] == *v)
-        });
-        if !event_has_match {
-            return false;
-        }
-    }
-
-    true
+fn matches_any(event: &Event, filters: &[CmnFilter]) -> bool {
+    filters.iter().any(|filter| filter.matches(event))
 }
 
 #[cfg(test)]
@@ -422,10 +323,10 @@ mod queue_tests {
             .unwrap()
     }
 
-    fn subscriptions() -> Arc<RwLock<HashMap<String, CmnFilter>>> {
+    fn subscriptions() -> Arc<RwLock<HashMap<String, Filters>>> {
         Arc::new(RwLock::new(HashMap::from([(
             "live".into(),
-            parse_filter(&serde_json::json!({})),
+            vec![parse_filter(&serde_json::json!({})).unwrap()],
         )])))
     }
 
@@ -471,5 +372,43 @@ mod queue_tests {
             .unwrap();
         assert!(*signal.borrow());
         forward.await.unwrap();
+    }
+
+    #[test]
+    fn filters_match_by_id_author_kind_and_tags() {
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(30078), "{}")
+            .tag(Tag::hashtag("cmn-spore"))
+            .tag(Tag::custom("domain", ["example.com"]))
+            .finalize(&keys)
+            .unwrap();
+        let matches = |filter: Value| parse_filter(&filter).unwrap().matches(&event);
+        let other = Keys::generate().public_key().to_hex();
+        assert!(matches(serde_json::json!({})));
+        assert!(matches(serde_json::json!({"ids": [event.id.to_hex()]})));
+        assert!(!matches(serde_json::json!({"ids": ["0".repeat(64)]})));
+        assert!(matches(
+            serde_json::json!({"authors": [keys.public_key().to_hex()]})
+        ));
+        assert!(!matches(serde_json::json!({"authors": [other]})));
+        assert!(matches(
+            serde_json::json!({"#t": ["cmn-taste", "cmn-spore"], "kinds": [30078]})
+        ));
+        assert!(!matches(serde_json::json!({"#t": ["cmn-taste"]})));
+        assert!(matches(serde_json::json!({"#domain": ["example.com"]})));
+        assert!(!matches(serde_json::json!({"#domain": ["other.com"]})));
+        assert!(!matches(serde_json::json!({"kinds": [1]})));
+    }
+
+    #[test]
+    fn malformed_filters_are_refused() {
+        for filter in [
+            serde_json::json!([]),
+            serde_json::json!({"kinds": "30078"}),
+            serde_json::json!({"ids": ["short"]}),
+            serde_json::json!({"#domain": "example.com"}),
+        ] {
+            assert!(parse_filter(&filter).is_none(), "{filter}");
+        }
     }
 }

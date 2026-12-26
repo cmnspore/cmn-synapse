@@ -1,458 +1,401 @@
-//! HTTPS server module with TLS certificate management.
-//!
-//! Supports:
-//! - Self-signed certificates (development)
-//! - ACME (Let's Encrypt) certificates (production)
+//! HTTPS server and its certificate: self-signed, from files, or over ACME.
 
-use crate::config::AcmeConfig;
-use crate::storage::{Storage, StorageBackend};
-use rcgen::generate_simple_self_signed;
+use crate::config::{CertificateConfig, HttpsConfig};
+use crate::storage::SharedStorage;
+use anyhow::{Context, Result, anyhow, ensure};
+use async_trait::async_trait;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use futures::StreamExt;
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
-use tracing::{error, info, warn};
+use tokio_rustls_acme::{AccountCache, AcmeConfig, AcmeState, CertCache};
+use tracing::{error, info};
 
-/// The process-wide rustls crypto provider installed at startup.
-fn default_crypto_provider()
--> Result<Arc<rustls::crypto::CryptoProvider>, Box<dyn std::error::Error + Send + Sync>> {
-    rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .ok_or_else(|| "no rustls crypto provider is installed".into())
+/// How often certificates that this node does not renew over ACME are read again.
+const RELOAD_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+const SELF_SIGNED_SETTING: &str = "self_signed_certificate";
+
+type Shutdown = tokio::sync::broadcast::Receiver<()>;
+
+/// Certificate chain and key as PEM.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Certificate {
+    cert_pem: String,
+    key_pem_secret: String,
 }
 
-/// Generate a self-signed certificate for development
-pub fn generate_self_signed(domains: &[String]) -> Result<(String, String), rcgen::Error> {
-    info!(domains = %domains.join(","), "Generating self-signed certificate");
-    let certified_key = generate_simple_self_signed(domains.to_vec())?;
-    let cert_pem = certified_key.cert.pem();
-    let key_pem = certified_key.signing_key.serialize_pem();
-    Ok((cert_pem, key_pem))
+#[derive(Serialize, Deserialize)]
+struct SelfSigned {
+    domains: Vec<String>,
+    expires_at_epoch_s: i64,
+    #[serde(flatten)]
+    certificate: Certificate,
 }
 
-/// Load or create certificate from storage
-pub async fn load_or_create_cert<S: Storage>(
-    storage: &S,
-    domains: &[String],
-    debug: bool,
-    self_signed_validity_days: i64,
-) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(cert) = storage.get_cert(domains).await? {
-        if !cert.needs_renewal(0) {
-            info!(
-                domains = %domains.join(","),
-                expires_at_rfc3339 = %cert.expires_at.to_string(),
-                self_signed = cert.self_signed,
-                "Using existing certificate from storage"
-            );
-            return Ok((cert.cert_pem, cert.key_pem_secret));
-        }
-
-        if cert.self_signed {
-            info!(domains = %domains.join(","), "Self-signed certificate expired, regenerating");
-        } else {
-            warn!(domains = %domains.join(","), "Let's Encrypt certificate expired");
-        }
-    }
-
-    if debug {
-        let (cert_pem, key_pem) = generate_self_signed(domains)?;
-        let expires_at = jiff::Timestamp::now()
-            + jiff::SignedDuration::from_hours(24 * self_signed_validity_days);
-
-        storage
-            .save_cert(domains, &cert_pem, &key_pem, expires_at, true)
-            .await?;
-
-        info!(
-            domains = %domains.join(","),
-            expires_at_rfc3339 = %expires_at.to_string(),
-            "Generated and saved self-signed certificate"
-        );
-
-        Ok((cert_pem, key_pem))
+/// Names that the certificate covers.
+pub fn certificate_domains(config: &HttpsConfig) -> Vec<String> {
+    if config.domains.is_empty() {
+        vec!["localhost".to_owned()]
     } else {
-        Err("No valid certificate found. Configure ACME for production.".into())
+        config.domains.clone()
     }
 }
 
-/// Parse PEM certificate and key into rustls types
-pub fn parse_pem(
-    cert_pem: &str,
-    key_pem: &str,
-) -> Result<
-    (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
-    Box<dyn std::error::Error + Send + Sync>,
-> {
-    let certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+/// Serve until shutdown.
+pub async fn run_server(
+    listener: TcpListener,
+    config: &HttpsConfig,
+    storage: SharedStorage,
+    app: axum::Router,
+    mut shutdown: Shutdown,
+) -> Result<()> {
+    let domains = certificate_domains(config);
+    let address = listener.local_addr()?;
+    let server = axum_server::from_tcp(listener.into_std()?)?;
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    info!(listen_addr = %address, domains = %domains.join(","), "HTTPS server listening");
 
-    if certs.is_empty() {
-        return Err("No certificates found in PEM".into());
+    if let CertificateConfig::Acme { directory, contact } = &config.certificate {
+        let mut state = acme_state(storage, &domains, directory, contact);
+        let mut tls = server_config_builder()?.with_cert_resolver(state.resolver());
+        tls.alpn_protocols = alpn();
+        let server = server
+            .acceptor(state.axum_acceptor(Arc::new(tls)))
+            .serve(app);
+        let renew = async {
+            // This drives orders and renewals. It runs as long as the server does.
+            while let Some(event) = state.next().await {
+                match event {
+                    Ok(event) => info!(event = ?event, "Certificate state changed"),
+                    Err(error) => error!(error = %error, "Certificate order failed"),
+                }
+            }
+        };
+        tokio::select! {
+            result = server => result?,
+            () = renew => return Err(anyhow!("the certificate renewal stopped")),
+            _ = shutdown.recv() => {}
+        }
+        return Ok(());
     }
 
-    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
-
-    Ok((certs, key))
+    let mut current = load_certificate(&config.certificate, &storage, &domains).await?;
+    let tls = RustlsConfig::from_config(server_config(&current)?);
+    let server = server.acceptor(RustlsAcceptor::new(tls.clone())).serve(app);
+    let reload = async {
+        loop {
+            tokio::time::sleep(RELOAD_INTERVAL).await;
+            let reloaded = load_certificate(&config.certificate, &storage, &domains)
+                .await
+                .and_then(|certificate| Ok((server_config(&certificate)?, certificate)));
+            match reloaded {
+                Ok((_, certificate)) if certificate == current => {}
+                Ok((server_config, certificate)) => {
+                    tls.reload_from_config(server_config);
+                    current = certificate;
+                    info!("Certificate replaced");
+                }
+                Err(error) => error!(error = %error, "Failed to read the certificate again"),
+            }
+        }
+    };
+    tokio::select! {
+        result = server => result?,
+        () = reload => {}
+        _ = shutdown.recv() => {}
+    }
+    Ok(())
 }
 
-/// Create rustls ServerConfig from PEM strings
-pub fn create_rustls_config(
-    cert_pem: &str,
-    key_pem: &str,
-) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
-    let (certs, key) = parse_pem(cert_pem, key_pem)?;
+async fn load_certificate(
+    source: &CertificateConfig,
+    storage: &SharedStorage,
+    domains: &[String],
+) -> Result<Certificate> {
+    match source {
+        CertificateConfig::Files {
+            cert_path,
+            key_path,
+        } => Ok(Certificate {
+            cert_pem: tokio::fs::read_to_string(cert_path)
+                .await
+                .context("https.certificate.cert_path")?,
+            key_pem_secret: tokio::fs::read_to_string(key_path)
+                .await
+                .context("https.certificate.key_path")?,
+        }),
+        CertificateConfig::SelfSigned { validity_days } => {
+            self_signed(storage, domains, *validity_days).await
+        }
+        CertificateConfig::Acme { .. } => Err(anyhow!("ACME certificates are not loaded")),
+    }
+}
 
-    let mut config = ServerConfig::builder_with_provider(default_crypto_provider()?)
+/// The stored self-signed certificate, or a new one if that has expired or is for
+/// other names.
+async fn self_signed(
+    storage: &SharedStorage,
+    domains: &[String],
+    validity_days: u32,
+) -> Result<Certificate> {
+    use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+
+    let now = Timestamp::now();
+    if let Some(stored) = storage.setting(SELF_SIGNED_SETTING).await? {
+        let stored: SelfSigned = serde_json::from_str(&stored)?;
+        if stored.domains == domains && stored.expires_at_epoch_s > now.as_second() {
+            return Ok(stored.certificate);
+        }
+    }
+    info!(domains = %domains.join(","), "Generating a self-signed certificate");
+    let expires = now.checked_add(SignedDuration::from_hours(24 * i64::from(validity_days)))?;
+    let day = |time: Timestamp| {
+        let date = time.to_zoned_datetime(TimeZone::UTC).date();
+        Ok::<_, std::num::TryFromIntError>(rcgen::date_time_ymd(
+            i32::from(date.year()),
+            date.month().try_into()?,
+            date.day().try_into()?,
+        ))
+    };
+    let mut params = rcgen::CertificateParams::new(domains.to_vec())?;
+    params.not_before = day(now)?;
+    params.not_after = day(expires)?;
+    let key = rcgen::KeyPair::generate()?;
+    let certificate = Certificate {
+        cert_pem: params.self_signed(&key)?.pem(),
+        key_pem_secret: key.serialize_pem(),
+    };
+    let stored = SelfSigned {
+        domains: domains.to_vec(),
+        expires_at_epoch_s: expires.as_second(),
+        certificate: certificate.clone(),
+    };
+    storage
+        .put_setting(SELF_SIGNED_SETTING, &serde_json::to_string(&stored)?)
+        .await?;
+    Ok(certificate)
+}
+
+fn alpn() -> Vec<Vec<u8>> {
+    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+}
+
+fn server_config_builder()
+-> Result<rustls::ConfigBuilder<ServerConfig, rustls::server::WantsServerCert>> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .context("no rustls crypto provider is installed")?;
+    Ok(ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_no_client_auth())
+}
 
-    // Enable HTTP/2 ALPN
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
+fn server_config(certificate: &Certificate) -> Result<Arc<ServerConfig>> {
+    let chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(certificate.cert_pem.as_bytes())
+            .collect::<Result<_, _>>()?;
+    ensure!(!chain.is_empty(), "the certificate file holds none");
+    let key = PrivateKeyDer::from_pem_slice(certificate.key_pem_secret.as_bytes())?;
+    let mut config = server_config_builder()?.with_single_cert(chain, key)?;
+    config.alpn_protocols = alpn();
     Ok(Arc::new(config))
 }
 
-/// Create TLS acceptor from storage certificate
-pub async fn create_tls_acceptor<S: Storage>(
-    storage: &S,
+/// The ACME state machine. It serves the stored certificate at once, and orders the
+/// next one when a third of the validity is left.
+fn acme_state(
+    storage: SharedStorage,
     domains: &[String],
-    debug: bool,
-    self_signed_validity_days: i64,
-) -> Result<tokio_rustls::TlsAcceptor, Box<dyn std::error::Error + Send + Sync>> {
-    let (cert_pem, key_pem) =
-        load_or_create_cert(storage, domains, debug, self_signed_validity_days).await?;
-    let config = create_rustls_config(&cert_pem, &key_pem)?;
-    Ok(tokio_rustls::TlsAcceptor::from(config))
+    directory: &str,
+    contact: &str,
+) -> AcmeState<anyhow::Error> {
+    let config = AcmeConfig::new(domains).contact([format!("mailto:{contact}")]);
+    let config = match directory {
+        "production" => config.directory_lets_encrypt(true),
+        "staging" => config.directory_lets_encrypt(false),
+        url => config.directory(url),
+    };
+    config.cache(AcmeCache { storage }).state()
 }
 
-/// Run HTTPS server with self-signed certificate.
-pub async fn run_server_self_signed(
-    addr: SocketAddr,
-    storage: &StorageBackend,
-    domains: &[String],
-    self_signed_validity_days: i64,
-    app: axum::Router,
-    shutdown_rx: tokio::sync::broadcast::Receiver<()>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind(addr).await?;
-    info!(listen_addr = %addr, domains = %domains.join(","), "HTTPS server (self-signed)");
-
-    let acceptor = create_tls_acceptor(storage, domains, true, self_signed_validity_days).await?;
-    run_with_acceptor(listener, acceptor, app, shutdown_rx).await
+/// ACME account and certificate in the node's storage.
+struct AcmeCache {
+    storage: SharedStorage,
 }
 
-/// Run HTTPS server with ACME (Let's Encrypt).
-pub async fn run_server_acme(
-    addr: SocketAddr,
-    storage: StorageBackend,
-    domains: &[String],
-    acme_cfg: &AcmeConfig,
-    renewal_days: i64,
-    app: axum::Router,
-    shutdown_rx: tokio::sync::broadcast::Receiver<()>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind(addr).await?;
-    let is_staging = acme_cfg.is_staging();
-    info!(listen_addr = %addr, domains = %domains.join(","), staging = is_staging, "HTTPS server (Let's Encrypt)");
-
-    // Check if we have a valid certificate in storage
-    if let Some(cert) = storage.get_cert(domains).await? {
-        if !cert.needs_renewal(renewal_days) {
-            info!(
-                domains = %domains.join(","),
-                expires_at_rfc3339 = %cert.expires_at.to_string(),
-                "Using existing Let's Encrypt certificate from storage"
-            );
-
-            let config = create_rustls_config(&cert.cert_pem, &cert.key_pem_secret)?;
-            let acceptor = tokio_rustls::TlsAcceptor::from(config);
-
-            // Start background renewal check
-            let renewal_storage = storage.clone();
-            let renewal_domains = domains.to_vec();
-            tokio::spawn(async move {
-                certificate_renewal_loop(renewal_storage, renewal_domains, renewal_days).await;
-            });
-
-            return run_with_acceptor(listener, acceptor, app, shutdown_rx).await;
-        }
-        info!(domains = %domains.join(","), "Certificate needs renewal");
+impl AcmeCache {
+    async fn load(&self, kind: &str, names: &[String], directory: &str) -> Result<Option<Vec<u8>>> {
+        let stored = self.storage.setting(&key(kind, names, directory)).await?;
+        Ok(stored.map(|text| STANDARD.decode(text)).transpose()?)
     }
 
-    info!(domains = %domains.join(","), "Starting ACME certificate acquisition");
-    run_acme_with_storage(listener, storage, domains, acme_cfg, app, shutdown_rx).await
-}
-
-/// Run ACME and store certificate in storage
-async fn run_acme_with_storage(
-    listener: TcpListener,
-    storage: StorageBackend,
-    domains: &[String],
-    acme_cfg: &AcmeConfig,
-    app: axum::Router,
-    mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use futures::StreamExt;
-    use tokio_rustls_acme::AcmeConfig as TokioAcmeConfig;
-    use tokio_rustls_acme::caches::DirCache;
-
-    let domains = domains.to_vec();
-    let contact = format!("mailto:{}", acme_cfg.contact);
-
-    // Create temporary directory for ACME
-    let temp_dir: &'static str = Box::leak(
-        std::env::temp_dir()
-            .join("synapse_acme")
-            .to_string_lossy()
-            .into_owned()
-            .into_boxed_str(),
-    );
-    std::fs::create_dir_all(temp_dir)?;
-
-    let mut acme_config = TokioAcmeConfig::new(domains.clone())
-        .contact([contact])
-        .cache(DirCache::new(temp_dir));
-
-    if acme_cfg.is_staging() {
-        warn!("Using Let's Encrypt STAGING environment");
-        acme_config = acme_config.directory_lets_encrypt(false);
-    } else {
-        info!("Using Let's Encrypt PRODUCTION environment");
-        acme_config = acme_config.directory_lets_encrypt(true);
-    }
-
-    let mut state = acme_config.state();
-    let mut rustls_config = ServerConfig::builder_with_provider(default_crypto_provider()?)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_cert_resolver(state.resolver());
-    rustls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let acceptor = state.axum_acceptor(Arc::new(rustls_config));
-
-    // Spawn task to handle ACME events and save to storage
-    let save_storage = storage.clone();
-    let save_domains = domains.clone();
-    let temp_dir_path = std::path::PathBuf::from(temp_dir);
-    tokio::spawn(async move {
-        loop {
-            match state.next().await {
-                Some(Ok(ok)) => {
-                    info!("ACME: {:?}", ok);
-                    if let Err(e) =
-                        sync_cert_to_storage(&save_storage, &save_domains, &temp_dir_path).await
-                    {
-                        error!("Failed to save certificate to storage: {}", e);
-                    }
-                }
-                Some(Err(err)) => error!("ACME error: {:?}", err),
-                None => break,
-            }
-        }
-    });
-
-    let addr = listener.local_addr()?;
-    info!(listen_addr = %addr, "ACME HTTPS server listening");
-
-    let server = axum_server::from_tcp(listener.into_std()?)?
-        .acceptor(acceptor)
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>());
-
-    tokio::select! {
-        result = server => {
-            result?;
-        }
-        _ = shutdown_rx.recv() => {
-            info!("ACME HTTPS server received shutdown signal");
-        }
-    }
-
-    info!("ACME HTTPS server stopped gracefully");
-    Ok(())
-}
-
-/// Sync certificate from temp directory to storage
-async fn sync_cert_to_storage(
-    storage: &StorageBackend,
-    domains: &[String],
-    cache_dir: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    for entry in std::fs::read_dir(cache_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file()
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.starts_with("cached_cert")
-        {
-            let data = std::fs::read(&path)?;
-            if let Ok(content) = String::from_utf8(data)
-                && let Some((cert_pem, key_pem)) = extract_cert_and_key(&content)
-                && let Ok((certs, _)) = parse_pem(&cert_pem, &key_pem)
-                && let Some(cert_der) = certs.first()
-                && let Ok(expires_at) = get_cert_expiry(cert_der)
-            {
-                storage
-                    .save_cert(domains, &cert_pem, &key_pem, expires_at, false)
-                    .await?;
-                info!(domains = %domains.join(","), expires_at_rfc3339 = %expires_at.to_string(),
-                                              "Saved Let's Encrypt certificate to storage");
-                return Ok(());
-            }
-        }
-    }
-
-    tracing::debug!("Certificate not yet in cache directory");
-    Ok(())
-}
-
-/// Extract certificate chain and key from combined PEM content
-fn extract_cert_and_key(content: &str) -> Option<(String, String)> {
-    let mut cert_pem = String::new();
-    let mut search_start = 0;
-    while let Some(cert_start) = content[search_start..].find("-----BEGIN CERTIFICATE-----") {
-        let abs_start = search_start + cert_start;
-        if let Some(cert_end) = content[abs_start..].find("-----END CERTIFICATE-----") {
-            let abs_end = abs_start + cert_end + "-----END CERTIFICATE-----".len();
-            cert_pem.push_str(&content[abs_start..abs_end]);
-            cert_pem.push('\n');
-            search_start = abs_end;
-        } else {
-            break;
-        }
-    }
-
-    if cert_pem.is_empty() {
-        return None;
-    }
-
-    let key_markers = [
-        ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
-        (
-            "-----BEGIN EC PRIVATE KEY-----",
-            "-----END EC PRIVATE KEY-----",
-        ),
-        (
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "-----END RSA PRIVATE KEY-----",
-        ),
-    ];
-
-    for (start_marker, end_marker) in key_markers {
-        if let (Some(key_start), Some(key_end)) =
-            (content.find(start_marker), content.find(end_marker))
-        {
-            let key_pem = content[key_start..key_end + end_marker.len()].to_string();
-            return Some((cert_pem, key_pem));
-        }
-    }
-
-    None
-}
-
-/// Get certificate expiry date from DER
-fn get_cert_expiry(
-    cert_der: &CertificateDer,
-) -> Result<jiff::Timestamp, Box<dyn std::error::Error + Send + Sync>> {
-    use x509_parser::prelude::*;
-
-    let (_, cert) = X509Certificate::from_der(cert_der.as_ref())?;
-    let not_after = cert.validity().not_after;
-    let timestamp = not_after.timestamp();
-
-    Ok(jiff::Timestamp::from_second(timestamp)?)
-}
-
-/// Background task to check certificate renewal
-async fn certificate_renewal_loop(
-    storage: StorageBackend,
-    domains: Vec<String>,
-    renewal_days: i64,
-) {
-    use tokio::time::{Duration, interval};
-
-    let mut interval = interval(Duration::from_secs(12 * 60 * 60));
-
-    loop {
-        interval.tick().await;
-
-        match storage.get_cert(&domains).await {
-            Ok(Some(cert)) => {
-                if cert.needs_renewal(renewal_days) {
-                    info!(
-                        domains = %domains.join(","),
-                        expires_at_rfc3339 = %cert.expires_at.to_string(),
-                        "Certificate needs renewal"
-                    );
-                    warn!("Certificate renewal needed. Restart server to renew.");
-                }
-            }
-            Ok(None) => {
-                warn!(domains = %domains.join(","), "No certificate found for renewal check");
-            }
-            Err(e) => {
-                error!(error = %e, "Failed to check certificate for renewal");
-            }
-        }
+    async fn store(
+        &self,
+        kind: &str,
+        names: &[String],
+        directory: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        self.storage
+            .put_setting(&key(kind, names, directory), &STANDARD.encode(data))
+            .await
     }
 }
 
-/// Run HTTPS server with a pre-configured TLS acceptor
-pub async fn run_with_acceptor(
-    listener: TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
-    app: axum::Router,
-    mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use tower::Service;
+fn key(kind: &str, names: &[String], directory: &str) -> String {
+    format!("{kind} {directory} {}", names.join(","))
+}
 
-    let addr = listener.local_addr()?;
-    info!(listen_addr = %addr, "HTTPS server listening");
+#[async_trait]
+impl CertCache for AcmeCache {
+    type EC = anyhow::Error;
 
-    loop {
-        tokio::select! {
-            accept_result = listener.accept() => {
-                match accept_result {
-                    Ok((stream, peer_addr)) => {
-                        let acceptor = acceptor.clone();
-                        let app = app.clone();
+    async fn load_cert(&self, domains: &[String], directory: &str) -> Result<Option<Vec<u8>>> {
+        self.load("acme_certificate", domains, directory).await
+    }
 
-                        tokio::spawn(async move {
-                            match acceptor.accept(stream).await {
-                                Ok(tls_stream) => {
-                                    let io = hyper_util::rt::TokioIo::new(tls_stream);
-                                    let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    async fn store_cert(&self, domains: &[String], directory: &str, cert: &[u8]) -> Result<()> {
+        self.store("acme_certificate", domains, directory, cert)
+            .await
+    }
+}
 
-                                    let service = match make_service.call(peer_addr).await {
-                                        Ok(s) => s,
-                                        Err(_) => return,
-                                    };
-                                    let hyper_service = hyper_util::service::TowerToHyperService::new(service);
-                                    let _ = hyper_util::server::conn::auto::Builder::new(
-                                        hyper_util::rt::TokioExecutor::new(),
-                                    )
-                                    .serve_connection_with_upgrades(io, hyper_service)
-                                    .await;
-                                }
-                                Err(e) => {
-                                    tracing::debug!(error = %e, "TLS handshake failed");
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        return Err(e.into());
-                    }
-                }
-            }
-            _ = shutdown_rx.recv() => {
-                info!("HTTPS server received shutdown signal");
+#[async_trait]
+impl AccountCache for AcmeCache {
+    type EA = anyhow::Error;
+
+    async fn load_account(&self, contact: &[String], directory: &str) -> Result<Option<Vec<u8>>> {
+        self.load("acme_account", contact, directory).await
+    }
+
+    async fn store_account(
+        &self,
+        contact: &[String],
+        directory: &str,
+        account: &[u8],
+    ) -> Result<()> {
+        self.store("acme_account", contact, directory, account)
+            .await
+    }
+}
+
+#[cfg(all(test, feature = "redb"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use tokio_rustls_acme::EventOk;
+
+    /// Nothing listens here.
+    const DIRECTORY: &str = "https://127.0.0.1:9/directory";
+
+    fn storage(directory: &tempfile::TempDir) -> SharedStorage {
+        let path = directory.path().join("data.redb");
+        Arc::new(crate::storage::RedbStorage::open(path).unwrap())
+    }
+
+    /// Store a certificate as an earlier order would have, valid from 60 days ago.
+    async fn issued(storage: &SharedStorage, names: &[String], days_left: u64) {
+        let now = std::time::SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let mut params = rcgen::CertificateParams::new(names.to_vec()).unwrap();
+        params.not_before = (now - 60 * day).into();
+        params.not_after = (now + u32::try_from(days_left).unwrap() * day).into();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let pem = format!("{}\n{}", key.serialize_pem(), certificate.pem());
+        let cache = AcmeCache {
+            storage: storage.clone(),
+        };
+        cache
+            .store_cert(names, DIRECTORY, pem.as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn next(state: &mut AcmeState<anyhow::Error>) -> Option<Result<EventOk, String>> {
+        tokio::time::timeout(Duration::from_secs(3), state.next())
+            .await
+            .ok()
+            .map(|event| event.unwrap().map_err(|error| error.to_string()))
+    }
+
+    /// A stored certificate used to end the renewal: nothing was ordered until the
+    /// next start after it had expired.
+    #[tokio::test]
+    async fn a_stored_certificate_is_served_and_renewed() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let directory = tempfile::tempdir().unwrap();
+        let storage = storage(&directory);
+        let names = vec!["example.com".to_owned()];
+
+        issued(&storage, &names, 10).await;
+        let mut state = acme_state(storage.clone(), &names, DIRECTORY, "a@example.com");
+        let first = next(&mut state).await.unwrap();
+        assert!(
+            matches!(first, Ok(EventOk::DeployedCachedCert)),
+            "{first:?}"
+        );
+        // Less than a third of its validity is left, so the next one is ordered.
+        let mut failed = false;
+        while let Some(event) = next(&mut state).await {
+            failed |= event.is_err();
+            if failed {
                 break;
             }
         }
+        assert!(failed, "no order was made");
+
+        // With most of it left, there is nothing to do yet.
+        issued(&storage, &names, 89).await;
+        let mut state = acme_state(storage, &names, DIRECTORY, "a@example.com");
+        let first = next(&mut state).await.unwrap();
+        assert!(
+            matches!(first, Ok(EventOk::DeployedCachedCert)),
+            "{first:?}"
+        );
+        assert!(next(&mut state).await.is_none());
     }
 
-    info!("HTTPS server stopped gracefully");
-    Ok(())
+    #[tokio::test]
+    async fn a_self_signed_certificate_is_kept_until_the_names_change() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let directory = tempfile::tempdir().unwrap();
+        let storage = storage(&directory);
+        let names = vec!["localhost".to_owned()];
+        let first = self_signed(&storage, &names, 30).await.unwrap();
+        server_config(&first).unwrap();
+        assert!(self_signed(&storage, &names, 30).await.unwrap() == first);
+        let other = vec!["example.com".to_owned()];
+        assert!(self_signed(&storage, &other, 30).await.unwrap() != first);
+    }
+
+    #[tokio::test]
+    async fn certificate_files_are_read() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let directory = tempfile::tempdir().unwrap();
+        let storage = storage(&directory);
+        let made = self_signed(&storage, &["localhost".to_owned()], 30)
+            .await
+            .unwrap();
+        let cert_path = directory.path().join("cert.pem");
+        let key_path = directory.path().join("key.pem");
+        std::fs::write(&cert_path, &made.cert_pem).unwrap();
+        std::fs::write(&key_path, &made.key_pem_secret).unwrap();
+        let source = CertificateConfig::Files {
+            cert_path: cert_path.to_string_lossy().into_owned(),
+            key_path: key_path.to_string_lossy().into_owned(),
+        };
+        let read = load_certificate(&source, &storage, &[]).await.unwrap();
+        assert!(read == made);
+        std::fs::write(&cert_path, "").unwrap();
+        let empty = load_certificate(&source, &storage, &[]).await.unwrap();
+        assert!(server_config(&empty).is_err());
+    }
 }

@@ -1,307 +1,253 @@
+//! The HTTP API.
+
 pub mod admin;
-pub mod cmn;
-pub(crate) mod common;
-pub mod mycelium;
+pub mod documents;
 #[cfg(feature = "nostr")]
 pub mod nostr;
+mod params;
 pub mod pulse;
 pub mod response;
 #[cfg(feature = "ruvector")]
 pub mod search;
-pub mod spore;
 
+use self::response::{ApiResult, LogMeta, Refusal, Success};
 use crate::config::AppConfig;
-use crate::storage::{LineageNode, Storage, StorageBackend};
-use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
-use axum::http::StatusCode;
+use crate::ingest::Pipeline;
+use crate::storage::SharedStorage;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::middleware::{self, Next};
-use axum::response::IntoResponse;
-use axum::{Router, routing::get, routing::post};
-use serde_json::Value;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Router, middleware::from_fn};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(feature = "nostr")]
-use crate::relay::RelayState;
-
 pub struct AppState {
     pub config: Arc<AppConfig>,
-    pub storage: StorageBackend,
-    pub crawler: crate::crawler::Crawler,
-    pub cmn_cache: Arc<crate::cmn_cache::CmnCache>,
-    #[cfg(feature = "nostr")]
-    pub nostr_relay: Option<Arc<RelayState>>,
+    pub storage: SharedStorage,
+    pub pipeline: Arc<Pipeline>,
     #[cfg(feature = "ruvector")]
-    pub search: Option<Arc<crate::search::SearchBackend>>,
-    #[cfg(feature = "ruvector")]
-    pub graph: Option<Arc<crate::search::SporeGraph>>,
-    /// Packed rate-limit state: upper 32 bits = epoch second, lower 32 bits = counter.
-    /// Atomically updated via CAS to avoid TOCTOU races.
-    pub rate_state: AtomicU64,
+    pub search: Option<Arc<crate::search::SearchEngine>>,
+    /// Second and number of requests in it; see [`rate_limit_check`].
+    rate: AtomicU64,
+}
+
+/// The bonds of this program say which conventions its modules implement.
+const SPORE_CORE_JSON: &str = include_str!("../../spore.core.json");
+
+impl AppState {
+    pub fn new(
+        config: Arc<AppConfig>,
+        storage: SharedStorage,
+        pipeline: Arc<Pipeline>,
+        #[cfg(feature = "ruvector")] search: Option<Arc<crate::search::SearchEngine>>,
+    ) -> Self {
+        Self {
+            config,
+            storage,
+            pipeline,
+            #[cfg(feature = "ruvector")]
+            search,
+            rate: AtomicU64::new(0),
+        }
+    }
+
+    fn has_search(&self) -> bool {
+        #[cfg(feature = "ruvector")]
+        return self.search.is_some();
+        #[cfg(not(feature = "ruvector"))]
+        false
+    }
+
+    fn has_nostr(&self) -> bool {
+        #[cfg(feature = "nostr")]
+        return self.pipeline.nostr.is_some();
+        #[cfg(not(feature = "nostr"))]
+        false
+    }
+
+    /// Conventions that this process serves now: name, and ID of the strain.
+    fn modules(&self) -> Vec<(&'static str, &'static str)> {
+        let mut modules = vec![("synapse", "strain-synapse")];
+        if self.has_search() {
+            modules.push(("search", "strain-synapse-search"));
+        }
+        if self.has_nostr() {
+            modules.push(("nostr", "strain-synapse-nostr"));
+        }
+        modules
+    }
+
+    fn capabilities(&self) -> Vec<&'static str> {
+        self.modules().into_iter().map(|(name, _)| name).collect()
+    }
 }
 
 pub fn create_router(state: Arc<AppState>) -> Router<()> {
-    let mut router = Router::new()
-        // Health check
+    let router = Router::new()
         .route("/health", get(health))
-        // CMN endpoints (domain-level)
-        .route("/synapse/cmn/{domain}", get(cmn::get_cmn))
-        .route("/synapse/cmn/{domain}/tastes", get(cmn::get_cmn_tastes))
-        // Mycelium endpoints (hash-based)
+        .route("/synapse/cmn/{domain}", get(documents::get_cmn))
         .route(
-            "/synapse/mycelium/{hash}",
-            get(mycelium::get_mycelium_by_hash),
+            "/synapse/cmn/{domain}/tastes",
+            get(documents::get_cmn_tastes),
         )
-        // Taste endpoint (hash-based)
-        .route("/synapse/taste/{hash}", get(spore::get_taste))
-        // Spore endpoints
-        .route("/synapse/spore/{hash}", get(spore::get_spore))
-        .route("/synapse/spore/{hash}/bonds", get(spore::get_spore_bonds))
-        .route("/synapse/spore/{hash}/tastes", get(spore::get_spore_tastes))
-        // Pulse endpoint
+        .route("/synapse/mycelium/{hash}", get(documents::get_mycelium))
+        .route("/synapse/taste/{hash}", get(documents::get_taste))
+        .route("/synapse/spore/{hash}", get(documents::get_spore))
+        .route(
+            "/synapse/spore/{hash}/bonds",
+            get(documents::get_spore_bonds),
+        )
+        .route(
+            "/synapse/spore/{hash}/tastes",
+            get(documents::get_spore_tastes),
+        )
         .route("/synapse/pulse", post(pulse::handle_pulse))
-        // Admin endpoint
         .route("/synapse/admin/status", get(admin::admin_status));
 
-    // Nostr relay WebSocket endpoint
+    // Routes of modules exist in any case, and say so when the module is off.
     #[cfg(feature = "nostr")]
-    if state.nostr_relay.is_some() {
-        router = router.route("/synapse/nostr", get(nostr::nostr_relay_handler));
-    }
-
-    // Search endpoint
+    let router = router.route("/synapse/nostr", get(nostr::nostr_relay));
+    #[cfg(not(feature = "nostr"))]
+    let router = router.route(
+        "/synapse/nostr",
+        get(|| async { Refusal::disabled("relay_unavailable") }),
+    );
     #[cfg(feature = "ruvector")]
-    if state.search.is_some() {
-        router = router.route("/synapse/search", get(search::handle_search));
-    }
+    let router = router.route("/synapse/search", get(search::handle_search));
+    #[cfg(not(feature = "ruvector"))]
+    let router = router.route(
+        "/synapse/search",
+        get(|| async { Refusal::disabled("search_unavailable") }),
+    );
 
-    let max_body = state.config.pulse.max_body_bytes;
-    let max_concurrent = state.config.rate_limit.max_concurrent_requests;
-    let rps = state.config.rate_limit.requests_per_second;
-
+    let limits = &state.config.rate_limit;
+    let max_concurrent = usize::try_from(limits.max_concurrent_requests).unwrap_or(usize::MAX);
     let mut router = router
-        .layer(DefaultBodyLimit::max(max_body))
-        .layer(middleware::from_fn_with_state(state.clone(), access_log));
-
-    // Apply per-second rate limiting if configured (0 = unlimited)
-    if rps > 0 {
+        .layer(DefaultBodyLimit::max(state.config.pulse.max_body_bytes))
+        .layer(from_fn(envelope_errors));
+    if limits.requests_per_second > 0 {
         router = router.layer(middleware::from_fn_with_state(state.clone(), rate_limit));
     }
-
-    // Apply concurrency limiting if configured (0 = unlimited)
+    router = router.layer(middleware::from_fn_with_state(state.clone(), access_log));
     if max_concurrent > 0 {
-        router
-            .layer(tower::limit::ConcurrencyLimitLayer::new(
-                max_concurrent as usize,
-            ))
-            .with_state(state)
-    } else {
-        router.with_state(state)
+        router = router.layer(tower::limit::ConcurrencyLimitLayer::new(
+            max_concurrent.min(tokio::sync::Semaphore::MAX_PERMITS),
+        ));
     }
+    router.with_state(state)
 }
 
-// Embed spore.core.json at compile time
-const SPORE_CORE_JSON: &str = include_str!("../../spore.core.json");
-
-async fn health(State(state): State<Arc<AppState>>) -> response::ApiResult {
-    let config_bonds = &state.config.bonds;
-
-    let bonds = if config_bonds.is_empty() {
-        // Parse embedded spore.core.json and extract bonds
-        serde_json::from_str::<serde_json::Value>(SPORE_CORE_JSON)
-            .ok()
-            .and_then(|v| v.get("bonds").cloned())
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-    } else {
-        config_bonds.clone()
-    };
-
-    response::success(serde_json::json!({"bonds": bonds}))
+/// `GET /health`: what this process serves now.
+async fn health(State(state): State<Arc<AppState>>) -> ApiResult {
+    let strains: Vec<&str> = state.modules().into_iter().map(|(_, id)| id).collect();
+    let program: Value = serde_json::from_str(SPORE_CORE_JSON).map_err(anyhow::Error::from)?;
+    let mut bonds: Vec<Value> = program["bonds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|bond| {
+            bond["relation"] == "follows"
+                && bond["id"].as_str().is_some_and(|id| strains.contains(&id))
+        })
+        .cloned()
+        .collect();
+    bonds.extend(state.config.bonds.iter().map(|bond| json!(bond)));
+    Ok(Success::new(json!({
+        "capabilities": state.capabilities(),
+        "bonds": bonds,
+    })))
 }
 
-async fn access_log(
-    State(state): State<Arc<AppState>>,
-    req: axum::extract::Request,
-    next: Next,
-) -> impl IntoResponse {
-    let method = req.method().to_string();
-    let path = req.uri().path().to_string();
-    let start = crate::time::now_epoch_ms();
+/// Put errors of the router and its extractors into the envelope.
+async fn envelope_errors(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    let is_error = status.is_client_error() || status.is_server_error();
+    if !is_error || response.extensions().get::<LogMeta>().is_some() {
+        return response;
+    }
+    let mut headers = response.headers().clone();
+    headers.remove(CONTENT_TYPE);
+    headers.remove(CONTENT_LENGTH);
+    let mut enveloped = Refusal::of_status(status).into_response();
+    enveloped.headers_mut().extend(headers);
+    enveloped
+}
 
-    let res = next.run(req).await;
+async fn access_log(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let method = request.method().to_string();
+    let path = request.uri().path().to_string();
+    let start = std::time::Instant::now();
+    let response = next.run(request).await;
 
-    let status_code = res.status().as_u16();
-    let duration_ms = crate::time::now_epoch_ms().saturating_sub(start);
-
-    // Build fields
-    let mut fields = serde_json::json!({
+    let mut fields = json!({
         "method": method,
         "path": path,
-        "status_code": status_code,
+        "status_code": response.status().as_u16(),
     });
-
-    // Build trace with duration + handler trace fields
-    let mut trace = serde_json::json!({
-        "duration_ms": duration_ms,
-    });
-
-    // Extract log metadata from response extension (set by ApiResponse::into_response)
-    if let Some(log_meta) = res.extensions().get::<response::LogMeta>() {
-        if let Some(result) = &log_meta.result {
+    if let Some(meta) = response.extensions().get::<LogMeta>() {
+        if let Some(result) = &meta.result {
             fields["result"] = result.clone();
         }
-        if let Some(error) = &log_meta.error {
+        if let Some(error) = &meta.error {
             fields["error"] = error.clone();
         }
-        if let Some(handler_trace) = &log_meta.trace
-            && let (Some(target), Some(source)) = (trace.as_object_mut(), handler_trace.as_object())
-        {
-            for (k, v) in source {
-                target.insert(k.clone(), v.clone());
-            }
-        }
     }
-
-    let event = agent_first_data::json_log(fields).trace(trace).build();
-    let format = match state.config.log_format.as_str() {
-        "plain" => agent_first_data::OutputFormat::Plain,
-        "yaml" => agent_first_data::OutputFormat::Yaml,
-        _ => agent_first_data::OutputFormat::Json,
-    };
-
-    let stdout = std::io::stdout();
-    let mut emitter =
-        agent_first_data::CliEmitter::stream(stdout.lock(), format).with_strict_protocol();
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let event = agent_first_data::json_log(fields)
+        .trace(serde_json::Map::from_iter([(
+            "duration_ms".to_owned(),
+            json!(duration_ms),
+        )]))
+        .timestamp_now()
+        .build();
+    let mut emitter = agent_first_data::cli::CliEmitter::from_output_to(
+        agent_first_data::cli::OutputTo::Split,
+        state.config.output_format(),
+    );
     let _ = emitter.emit(event);
-
-    res
+    response
 }
 
-/// Atomic CAS rate limiter.
-///
-/// Packs the current epoch-second window (upper 32 bits) and request count
-/// (lower 32 bits) into a single `AtomicU64`. Uses `compare_exchange_weak`
-/// to atomically check-and-increment, eliminating TOCTOU races between
-/// separate window and counter atomics.
-fn rate_limit_check(atom: &AtomicU64, rps: u64, now_s: u64) -> bool {
-    let now_s_u32 = now_s as u32;
-    loop {
-        let current = atom.load(Ordering::Relaxed);
-        let window = (current >> 32) as u32;
-        let count = (current & 0xFFFF_FFFF) as u32;
-
-        let (new_window, new_count) = if now_s_u32 != window {
-            (now_s_u32, 1u32)
-        } else if (count as u64) < rps {
-            (window, count + 1)
+/// Count a request in the current second. The second (upper half) and the count
+/// (lower half) are one number, so both change together.
+fn rate_limit_check(rate: &AtomicU64, max_per_second: u64, now_s: u64) -> bool {
+    let window = now_s & 0xFFFF_FFFF;
+    rate.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let count = if current >> 32 == window {
+            current & 0xFFFF_FFFF
         } else {
-            return false;
+            0
         };
-
-        let new_value = ((new_window as u64) << 32) | (new_count as u64);
-        if atom
-            .compare_exchange_weak(current, new_value, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            return true;
-        }
-    }
+        (count < max_per_second.min(0xFFFF_FFFF)).then(|| (window << 32) | (count + 1))
+    })
+    .is_ok()
 }
 
-/// Simple per-second rate limiter middleware.
-async fn rate_limit(
-    State(state): State<Arc<AppState>>,
-    req: axum::extract::Request,
-    next: Next,
-) -> impl IntoResponse {
-    let rps = state.config.rate_limit.requests_per_second;
+async fn rate_limit(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let max_per_second = state.config.rate_limit.requests_per_second;
     let now_s = crate::time::now_epoch_ms() / 1000;
-
-    if !rate_limit_check(&state.rate_state, rps, now_s) {
-        return response::error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "Too many requests",
-        )
-        .into_response();
-    }
-
-    next.run(req).await.into_response()
-}
-
-/// Extract spore summary from stored JSON via substrate::Spore.
-fn extract_summary(data: &[u8]) -> (String, String, String, Vec<String>) {
-    if let Ok(spore) = serde_json::from_slice::<substrate::Spore>(data) {
-        let core = &spore.capsule.core;
-        (
-            core.name.clone(),
-            core.synopsis.clone(),
-            core.license.clone(),
-            core.intent.clone(),
-        )
+    if rate_limit_check(&state.rate, max_per_second, now_s) {
+        next.run(request).await
     } else {
-        (String::new(), String::new(), String::new(), Vec::new())
+        // The window is one second.
+        Refusal::rate_limited(1).into_response()
     }
 }
 
-/// Format lineage nodes with spore summaries looked up from storage.
-///
-/// Uses batch fetch to avoid N+1 queries — one round-trip for all spore summaries.
-pub async fn format_nodes(nodes: &[LineageNode], storage: &StorageBackend) -> Vec<Value> {
-    use std::collections::HashMap;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Parse URIs and collect unique hashes for batch fetch
-    let parsed: Vec<(String, String)> = nodes
-        .iter()
-        .map(|node| match substrate::parse_uri(&node.uri) {
-            Ok(p) => (p.domain, p.hash.unwrap_or_default()),
-            Err(_) => (String::new(), String::new()),
-        })
-        .collect();
-
-    let unique_hashes: Vec<&str> = parsed
-        .iter()
-        .map(|(_, h)| h.as_str())
-        .filter(|h| !h.is_empty())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-
-    // Batch fetch all spore data in a single query
-    let spore_map: HashMap<String, (String, String, String, Vec<String>)> =
-        match storage.get_spores_batch(&unique_hashes).await {
-            Ok(batch) => batch
-                .into_iter()
-                .filter_map(|(hash, data)| data.map(|d| (hash, extract_summary(&d))))
-                .collect(),
-            Err(_) => HashMap::new(),
-        };
-
-    let mut results = Vec::with_capacity(nodes.len());
-    for (i, node) in nodes.iter().enumerate() {
-        let (domain, hash) = &parsed[i];
-
-        // Use the first ref's relation as the primary relation for this node.
-        // Raw string — no enum parsing, forward-compatible with new relation types.
-        let relation = node
-            .refs
-            .first()
-            .map(|r| r.relation.as_str())
-            .unwrap_or("unknown");
-
-        let (name, synopsis, license, intent) = spore_map.get(hash).cloned().unwrap_or_default();
-
-        results.push(serde_json::json!({
-            "uri": node.uri,
-            "domain": domain,
-            "name": name,
-            "synopsis": synopsis,
-            "license": license,
-            "intent": intent,
-            "relation": relation,
-        }));
+    #[test]
+    fn the_rate_limit_counts_within_one_second() {
+        let rate = AtomicU64::new(0);
+        assert!(rate_limit_check(&rate, 2, 100));
+        assert!(rate_limit_check(&rate, 2, 100));
+        assert!(!rate_limit_check(&rate, 2, 100));
+        assert!(rate_limit_check(&rate, 2, 101));
     }
-    results
 }

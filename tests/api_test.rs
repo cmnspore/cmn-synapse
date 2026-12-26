@@ -1,1299 +1,953 @@
+//! Documents over HTTP, from the network to the answer.
+#![cfg(feature = "redb")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use serde_json::Value;
+use axum::http::{Request, StatusCode, header};
+use serde_json::{Value, json};
 use std::sync::Arc;
-use substrate::BondRelation;
-use synapse::storage::{SporeBond, Storage, StorageBackend};
-use tower::ServiceExt;
+use substrate::*;
+use support::*;
+use synapse::storage::{DocumentKind, SharedStorage};
+use synapse::{Channel, create_router};
 
-fn now_epoch_ms() -> u64 {
-    use std::time::SystemTime;
-
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+/// A node with the first author published and synchronized.
+async fn indexed(
+    storage: SharedStorage,
+    spores: impl FnOnce(&Author) -> Vec<SpDoc>,
+) -> (Net, Author, Node, Vec<SpDoc>) {
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let spores = spores(&alice);
+    alice.publish(&net, &spores.iter().collect::<Vec<_>>(), &[]);
+    let node = Node::new(&net, storage).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    (net, alice, node, spores)
 }
 
-// Helper to create a test storage backend (redb)
-fn create_test_storage() -> StorageBackend {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let db_path = temp_dir.path().join("test.db");
-    let storage = synapse::RedbStorage::open(db_path).unwrap();
-    StorageBackend::Redb(storage)
+fn spore_url(spore: &SpDoc) -> String {
+    format!("/synapse/spore/{}", hash(spore))
 }
 
-fn test_config() -> Arc<synapse::config::AppConfig> {
-    Arc::new(synapse::config::AppConfig {
-        debug: true,
-        log_format: "json".to_string(),
-        bonds: vec![],
-        storage: synapse::config::StorageConfig {
-            backend: "redb".to_string(),
-            postgres_url_secret: None,
-            redb_path: Some("test.db".to_string()),
-        },
-        http: Some(synapse::config::HttpConfig {
-            enabled: true,
-            address: "127.0.0.1:0".to_string(),
-        }),
-        https: None,
-        cache: synapse::config::CacheConfig::default(),
-        pulse: synapse::config::PulseConfig::default(),
-        rate_limit: synapse::config::RateLimitConfig::default(),
-        retry: synapse::config::RetryConfig::default(),
-        lineage: synapse::config::LineageConfig::default(),
-        #[cfg(feature = "nostr")]
-        nostr: None,
-        #[cfg(feature = "ruvector")]
-        search: None,
+// ── Documents ──
+
+#[tokio::test]
+async fn documents_are_served_as_received_with_their_hosts() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let mut core = alice.core("Tool", now());
+    // Names and URLs that redaction would change in our own fields.
+    core.extra.insert("sample_secret".into(), json!("kept"));
+    let mut hosting = hosting();
+    hosting.dist.push(SporeDist::Git {
+        url: "https://user:kept@example.com/r?token_secret=kept".into(),
+        git_ref: None,
+    });
+    let tool = SpDoc::seal(&core, &hosting, &alice.signer).unwrap();
+    let mycelium = alice.publish(&net, &[&tool], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    assert_eq!(node.pulse(&text(&tool)).await, accepted());
+    assert_eq!(node.pulse(&text(&mycelium)).await, accepted());
+
+    let kind = DocumentKind::Spore;
+    let stored = node.storage.document(kind, &hash(&tool)).await.unwrap();
+    assert_eq!(stored.unwrap(), text(&tool));
+    let served = node.result(&spore_url(&tool)).await.unwrap();
+    assert_eq!(served["document"], *tool.raw());
+    assert_eq!(served["hosts"], json!([ALICE]));
+
+    let url = format!("/synapse/mycelium/{}", hash(&mycelium));
+    let served = node.result(&url).await.unwrap();
+    assert_eq!(served["document"], *mycelium.raw());
+
+    let served = node.result(&format!("/synapse/cmn/{ALICE}")).await.unwrap();
+    let entry = VerifiedDomain::verify(served["document"].clone(), &alice.domain).unwrap();
+    assert_eq!(entry.serial(), 1);
+    assert_eq!(served["hosts"], json!([ALICE]));
+}
+
+#[tokio::test]
+async fn unknown_and_malformed_names_are_told_apart() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let node = Node::new(&net, database.open().await).await;
+    let missing = Hash::of(b"missing");
+    for kind in ["spore", "mycelium", "taste"] {
+        let url = format!("/synapse/{kind}/{missing}");
+        assert_eq!(node.result(&url).await, Err((404, "not_found".into())));
+        let url = format!("/synapse/{kind}/nonsense");
+        assert_eq!(node.result(&url).await, Err((400, "invalid_hash".into())));
+    }
+    let url = format!("/synapse/spore/{missing}/bonds");
+    assert_eq!(node.result(&url).await, Err((404, "not_found".into())));
+    let result = node.result("/synapse/cmn/Not_A_Domain").await;
+    assert_eq!(result, Err((400, "invalid_domain".into())));
+    // Nothing is served at this domain.
+    let result = node.result(&format!("/synapse/cmn/{BOB}")).await;
+    assert_eq!(result, Err((502, "cmn_fetch_failed".into())));
+}
+
+#[tokio::test]
+async fn a_spore_can_have_several_hosts() {
+    let database = Database::redb();
+    let (net, alice, node, spores) = indexed(database.open().await, |alice| {
+        vec![alice.spore("Tool", 1000)]
     })
-}
-
-// Helper to create test router
-async fn create_test_app() -> axum::Router {
-    let config = test_config();
-    let storage = create_test_storage();
-    let cmn_cache = Arc::new(synapse::cmn_cache::CmnCache::new(
-        300,
-        256 * 1024,
-        reqwest::Client::new(),
-    ));
-    let cache_config = synapse::config::CacheConfig::default();
-    let crawler = synapse::crawler::Crawler::new(
-        storage.clone(),
-        cmn_cache.clone(),
-        reqwest::Client::new(),
-        &cache_config,
-        &config.pulse,
-        #[cfg(feature = "ruvector")]
-        None,
-        #[cfg(feature = "ruvector")]
-        None,
-    );
-    synapse::handlers::response::set_storage_backend("redb");
-    let state = Arc::new(synapse::AppState {
-        config,
-        storage,
-        crawler,
-        cmn_cache,
-        rate_state: std::sync::atomic::AtomicU64::new(0),
-        #[cfg(feature = "nostr")]
-        nostr_relay: None,
-        #[cfg(feature = "ruvector")]
-        search: None,
-        #[cfg(feature = "ruvector")]
-        graph: None,
-    });
-    synapse::create_router(state)
+    .await;
+    let mut bob = Author::new(BOB);
+    let copy = spores[0]
+        .rehost(bob.domain.clone(), &hosting(), &bob.signer)
+        .unwrap();
+    bob.publish(&net, &[], &[]);
+    assert_eq!(node.pulse(&text(&copy)).await, accepted());
+    let served = node.result(&spore_url(&copy)).await.unwrap();
+    assert_eq!(served["hosts"], json!([ALICE, BOB]));
+    // The author's own copy is the one that is served.
+    assert_eq!(served["document"], *spores[0].raw());
+    drop(alice);
 }
 
 #[tokio::test]
-async fn test_health_check() {
-    let app = create_test_app().await;
+async fn copies_of_mycelia_and_tastes_are_taken() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let (mut alice, mut bob) = (Author::new(ALICE), Author::new(BOB));
+    let target = CmnUri::for_domain(Domain::parse(CAROL).unwrap());
+    let taste = alice.taste(&target, TasteVerdict::Safe, now());
+    let mycelium = alice.publish(&net, &[], &[&taste]);
+    bob.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    let mycelium_copy = mycelium
+        .rehost(bob.domain.clone(), &NoHosting {}, &bob.signer)
+        .unwrap();
+    let taste_copy = taste
+        .rehost(bob.domain.clone(), &NoHosting {}, &bob.signer)
+        .unwrap();
+    // The author's server may be gone by then, if the node has seen it before.
+    node.result(&format!("/synapse/cmn/{ALICE}")).await.unwrap();
+    net.take_down(ALICE);
+    assert_eq!(node.pulse(&text(&mycelium_copy)).await, accepted());
+    assert_eq!(node.pulse(&text(&taste_copy)).await, accepted());
+    let url = format!("/synapse/taste/{}", hash(&taste));
+    assert_eq!(node.result(&url).await.unwrap()["hosts"], json!([BOB]));
+    // A copy says nothing about what is current at its host.
+    let record = node.storage.domain(BOB).await.unwrap().unwrap();
+    assert_eq!(record.mycelium, None);
+}
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/health")
-                .body(Body::empty())
-                .unwrap(),
+// ── Pulse ──
+
+#[tokio::test]
+async fn a_repeated_pulse_is_a_duplicate() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let tool = alice.spore("Tool", now());
+    let taste = alice.taste(tool.uri(), TasteVerdict::Fresh, now());
+    let mycelium = alice.mycelium(&[&tool], &[&taste], now());
+    let entry = alice.publish_mycelium(&net, &mycelium);
+    let node = Node::new(&net, database.open().await).await;
+    for document in [text(&tool), text(&taste), text(&mycelium), text(&entry)] {
+        let first = node.pulse(&document).await;
+        assert!(first == accepted() || document == text(&entry), "{first:?}");
+        assert_eq!(node.pulse(&document).await, duplicate());
+        // The same document with other spacing.
+        let compact = parse_json(document.as_bytes()).unwrap().to_string();
+        assert_eq!(node.pulse(&compact).await, duplicate());
+    }
+}
+
+#[tokio::test]
+async fn invalid_documents_are_refused_and_not_kept() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    alice.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    let tool = alice.spore("Tool", now());
+    let change = |pointer: &str, value: Value| {
+        let mut raw = tool.raw().clone();
+        *raw.pointer_mut(pointer).unwrap() = value;
+        raw.to_string()
+    };
+
+    assert_eq!(node.pulse("{").await, refused(400, "invalid_json"));
+    let repeated = text(&tool).replacen('{', "{\"$schema\": \"x\",", 1);
+    assert_eq!(
+        node.pulse(&repeated).await,
+        refused(400, "duplicate_json_key")
+    );
+    assert_eq!(node.pulse("{}").await.unwrap_err().0, 400);
+    let mut without_uri = tool.raw().clone();
+    without_uri["capsule"]
+        .as_object_mut()
+        .unwrap()
+        .remove("uri");
+    let result = node.pulse(&without_uri.to_string()).await;
+    assert_eq!(result, refused(400, "schema_invalid"));
+    let result = node
+        .pulse(&change("/capsule/core/name", json!("Other")))
+        .await;
+    assert_eq!(result, refused(400, "uri_hash_mismatch"));
+
+    // Signed by someone else in the name of the domain.
+    let mut mallory = Author::new(ALICE);
+    mallory.signer = Ed25519Signer::from_seed(&[66; 32]).unwrap();
+    let forged = mallory.spore("Forged", now());
+    let result = node.pulse(&text(&forged)).await;
+    assert_eq!(result, refused(401, "key_untrusted"));
+    // A copy that the host did not sign.
+    let copy = tool.rehost(alice.domain.clone(), &hosting(), &mallory.signer);
+    let result = node.pulse(&text(&copy.unwrap())).await;
+    assert_eq!(result, refused(401, "signature_invalid"));
+
+    for spore in [&tool, &forged] {
+        let url = spore_url(spore);
+        assert_eq!(node.result(&url).await, Err((404, "not_found".into())));
+    }
+}
+
+#[tokio::test]
+async fn dates_in_the_future_are_limited() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    alice.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    let minute = 60_000;
+    let near = alice.spore("Near", now() + 4 * minute);
+    assert_eq!(node.pulse(&text(&near)).await, accepted());
+    let far = alice.spore("Far", now() + 10 * minute);
+    let result = node.pulse(&text(&far)).await;
+    assert_eq!(result, refused(400, "timestamp_in_future"));
+    // Tastes have a tighter limit.
+    let taste = alice.taste(near.uri(), TasteVerdict::Safe, now() + 4 * minute);
+    let result = node.pulse(&text(&taste)).await;
+    assert_eq!(result, refused(400, "timestamp_in_future"));
+}
+
+#[tokio::test]
+async fn an_unreachable_domain_is_not_the_senders_mistake() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let node = Node::new(&net, database.open().await).await;
+    let mut alice = Author::new(ALICE);
+    let tool = alice.spore("Tool", now());
+    let request = || {
+        Request::post("/synapse/pulse")
+            .body(Body::from(text(&tool)))
+            .unwrap()
+    };
+    net.answer(ALICE, ENTRY, wiremock::ResponseTemplate::new(503));
+    let (status, _, body) = node.send(request()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"]["retryable"], true);
+    alice.publish(&net, &[], &[]);
+    let (status, _, _) = node.send(request()).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_invalid_domain_state_never_falls_back_to_the_remembered_one() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    alice.publish(&net, &[], &[]);
+    let config = config(|value| value["cache"] = json!({"cmn_ttl_s": 0}));
+    let node = Node::with(&net, database.open().await, config).await;
+    let first = alice.spore("First", now());
+    assert_eq!(node.pulse(&text(&first)).await, accepted());
+
+    net.put(ALICE, ENTRY, "{\"not\": \"a cmn.json\"}");
+    let second = alice.spore("Second", now());
+    assert_eq!(node.pulse(&text(&second)).await.unwrap_err().0, 502);
+    let copy = second
+        .rehost(
+            Domain::parse(BOB).unwrap(),
+            &hosting(),
+            &Author::new(BOB).signer,
         )
-        .await
         .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
+    Author::new(BOB).publish(&net, &[], &[]);
+    assert_eq!(node.pulse(&text(&copy)).await.unwrap_err().0, 502);
 }
 
 #[tokio::test]
-async fn test_get_spore_not_found() {
-    let app = create_test_app().await;
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/synapse/spore/b3.nonexistent")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), 10000)
-        .await
-        .unwrap();
-    let json: Value = serde_json::from_slice(&body).unwrap();
-    assert!(
-        agent_first_data::validate_protocol_event(&json, true).is_ok(),
-        "error response must be strict AFDATA: {json}"
-    );
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json["error"]["code"], "not_found");
-    assert!(
-        json["error"]["hint"]
-            .as_str()
-            .is_some_and(|h| !h.is_empty()),
-        "error response should include hint: {:?}",
-        json
-    );
+async fn a_new_key_is_found_at_once() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    alice.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    let old = alice.spore("Old", now());
+    assert_eq!(node.pulse(&text(&old)).await, accepted());
+    alice.rotate(9, now());
+    alice.publish(&net, &[], &[]);
+    // The remembered cmn.json is recent, but does not have the key.
+    let new = alice.spore("New", now());
+    assert_eq!(node.pulse(&text(&new)).await, accepted());
+    assert_eq!(net.requests(ALICE, ENTRY), 2);
 }
 
 #[tokio::test]
-async fn test_save_and_get_spore() {
-    let storage = create_test_storage();
+async fn an_old_capsule_does_not_replace_the_hosts_own() {
+    let database = Database::redb();
+    let (net, alice, node, spores) = indexed(database.open().await, |alice| {
+        vec![alice.spore("Tool", now())]
+    })
+    .await;
+    let old = &spores[0];
+    let mut offer = hosting();
+    offer.dist.push(SporeDist::Tree {});
+    let new = SpDoc::seal(old.core(), &offer, &alice.signer).unwrap();
+    assert_eq!(hash(&new), hash(old));
+    alice.host(&net, &new);
+    assert_eq!(node.pulse(&text(&new)).await, accepted());
+    let served = async || node.result(&spore_url(old)).await.unwrap()["document"].clone();
+    assert_eq!(served().await, *new.raw());
+    assert_eq!(node.pulse(&text(old)).await, duplicate());
+    assert_eq!(served().await, *new.raw());
+}
 
-    // Save a test spore
-    let spore_data = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": "cmn://test.com/b3.abc123",
-        "capsule": {
-            "dist": [{"type": "archive", "filename": "test.tar.zst"}]
-        },
-        "spore": {
-            "name": "test-spore",
-            "synopsis": "A test spore",
-            "intent": ["testing"],
+// ── Domain state ──
+
+#[tokio::test]
+async fn a_notice_from_anyone_does_not_block_the_domain() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let first = alice.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    alice.serial = 0;
+    let first_entry = text(&alice.entry(&first));
+    assert_eq!(node.pulse(&first_entry).await, accepted());
+
+    // Someone repeats the notice, and invents others.
+    let mut mallory = Author::new(ALICE);
+    mallory.signer = Ed25519Signer::from_seed(&[66; 32]).unwrap();
+    mallory.serial = 1;
+    let forged = text(&mallory.entry(&first));
+    for _ in 0..5 {
+        assert_eq!(node.pulse(&first_entry).await, duplicate());
+        let result = node.pulse(&forged).await;
+        assert_eq!(result, refused(401, "domain_key_rotation_unproven"));
+    }
+    assert_eq!(net.requests(ALICE, ENTRY), 1);
+
+    let tool = alice.spore("Tool", now());
+    let mycelium = alice.mycelium(&[&tool], &[], now());
+    alice.host(&net, &tool);
+    let entry = alice.publish_mycelium(&net, &mycelium);
+    assert_eq!(node.pulse(&text(&entry)).await, accepted());
+    assert_eq!(node.sync().await, 0);
+    assert!(node.result(&spore_url(&tool)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_notice_does_not_replace_what_the_domain_serves() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let mycelium = alice.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+
+    // The first contact is a forged notice with a key that the domain does not have.
+    let mut mallory = Author::new(ALICE);
+    mallory.signer = Ed25519Signer::from_seed(&[66; 32]).unwrap();
+    let forged = text(&mallory.entry(&mycelium));
+    assert_eq!(node.pulse(&forged).await, refused(502, "cmn_not_live"));
+    // The domain has signed this one, but does not serve it yet.
+    let next = alice.entry(&mycelium);
+    assert_eq!(node.pulse(&text(&next)).await, refused(502, "cmn_not_live"));
+    net.put(ALICE, ENTRY, &text(&next));
+    assert_eq!(node.pulse(&text(&next)).await, accepted());
+}
+
+#[tokio::test]
+async fn the_domain_state_survives_a_restart() {
+    restart_contract(Database::redb()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires scripts/test-postgres.sh"]
+async fn postgres_contract_domain_state_survives_a_restart() {
+    restart_contract(Database::postgres().await).await;
+}
+
+async fn restart_contract(database: Database) {
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let tool = alice.spore("Tool", now());
+    let mycelium = alice.publish(&net, &[&tool], &[]);
+    alice.serial = 0;
+    let old = alice.entry(&mycelium);
+    let new = alice.publish_mycelium(&net, &mycelium);
+    let node = Node::new(&net, database.open().await).await;
+    assert_eq!(node.pulse(&text(&new)).await, accepted());
+    assert_eq!(node.sync().await, 0);
+    let before = node.storage.domain(ALICE).await.unwrap().unwrap();
+    assert_eq!(before.pin.as_ref().unwrap().serial, 2);
+    assert_eq!(before.cmn.as_deref(), Some(text(&new).as_str()));
+    drop(node);
+
+    let config = config(|value| value["cache"] = json!({"cmn_ttl_s": 0}));
+    let node = Node::with(&net, database.open().await, config).await;
+    assert_eq!(node.storage.domain(ALICE).await.unwrap().unwrap(), before);
+    assert_eq!(
+        node.pulse(&text(&old)).await,
+        refused(409, "domain_state_rollback")
+    );
+    // The domain itself, or whoever answers for it, cannot go back either.
+    net.put(ALICE, ENTRY, &text(&old));
+    let other = alice.spore("Other", now());
+    let result = node.pulse(&text(&other)).await;
+    assert_eq!(result, refused(502, "domain_state_rollback"));
+    // While the domain is away, its remembered state can be read.
+    net.take_down(ALICE);
+    let served = node.result(&format!("/synapse/cmn/{ALICE}")).await.unwrap();
+    assert_eq!(served["document"], *new.raw());
+    assert!(node.result(&spore_url(&tool)).await.is_ok());
+    drop(node);
+    database.finish().await;
+}
+
+// ── Mycelia ──
+
+#[tokio::test]
+async fn between_notices_the_later_mycelium_is_current() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let start = now() - 10_000;
+    let first = alice.mycelium(&[], &[], start);
+    alice.publish_mycelium(&net, &first);
+    let node = Node::new(&net, database.open().await).await;
+    assert_eq!(node.pulse(&text(&first)).await, accepted());
+
+    let (a, b) = (alice.spore("A", now()), alice.spore("B", now()));
+    let later = alice.mycelium(&[&a], &[], start + 10);
+    assert_eq!(node.pulse(&text(&later)).await, accepted());
+    let older = alice.mycelium(&[&b], &[], start + 5);
+    assert_eq!(
+        node.pulse(&text(&older)).await,
+        refused(409, "mycelium_stale")
+    );
+    let other = alice.mycelium(&[&b], &[], start + 10);
+    assert_eq!(
+        node.pulse(&text(&other)).await,
+        refused(409, "mycelium_conflict")
+    );
+    assert_eq!(node.pulse(&text(&later)).await, duplicate());
+    let current = async || {
+        let record = node.storage.domain(ALICE).await.unwrap().unwrap();
+        record.mycelium.unwrap().hash
+    };
+    assert_eq!(current().await, *hash(&later));
+    // The state that named the first one was applied, and does not undo this.
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    assert_eq!(current().await, *hash(&later));
+
+    // A new cmn.json decides, whatever the time of what it names.
+    let entry = alice.publish_mycelium(&net, &older);
+    assert_eq!(node.pulse(&text(&entry)).await, accepted());
+    alice.host(&net, &b);
+    assert_eq!(node.sync().await, 0);
+    assert_eq!(current().await, *hash(&older));
+    let listed = node.storage.listed_spores(ALICE).await.unwrap();
+    assert_eq!(listed, [hash(&b).to_string()]);
+}
+
+#[tokio::test]
+async fn a_mycelium_does_not_get_ahead_of_an_unapplied_notice() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let start = now() - 10_000;
+    let first = alice.mycelium(&[], &[], start);
+    alice.publish_mycelium(&net, &first);
+    let node = Node::new(&net, database.open().await).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+
+    let (a, b) = (alice.spore("A", now()), alice.spore("B", now()));
+    let named = alice.mycelium(&[&a], &[], start + 20);
+    alice.publish_mycelium(&net, &named);
+    let offered = alice.mycelium(&[&b], &[], start + 10);
+    assert_eq!(
+        node.pulse(&text(&offered)).await,
+        refused(409, "mycelium_stale")
+    );
+    let record = node.storage.domain(ALICE).await.unwrap().unwrap();
+    assert_eq!(record.mycelium.unwrap().hash, *hash(&named));
+}
+
+#[tokio::test]
+async fn a_left_out_spore_does_not_return_with_an_old_pulse() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let old = alice.spore("Old", now() - 1000);
+    alice.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    assert_eq!(node.pulse(&text(&old)).await, accepted());
+    assert!(node.storage.listed_spores(ALICE).await.unwrap().is_empty());
+    let new = alice.spore("New", now() + 1000);
+    assert_eq!(node.pulse(&text(&new)).await, accepted());
+    let listed = node.storage.listed_spores(ALICE).await.unwrap();
+    assert_eq!(listed, [hash(&new).to_string()]);
+}
+
+// ── Crawler ──
+
+#[tokio::test]
+async fn a_failed_synchronization_is_repeated() {
+    retry_contract(Database::redb()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires scripts/test-postgres.sh"]
+async fn postgres_contract_failed_synchronization_is_repeated() {
+    retry_contract(Database::postgres().await).await;
+}
+
+async fn retry_contract(database: Database) {
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let (good, late) = (alice.spore("Good", now()), alice.spore("Late", now()));
+    let gone = alice.spore("Gone", now());
+    let taste = alice.taste(good.uri(), TasteVerdict::Sweet, now());
+    let mycelium = alice.publish(&net, &[&good, &late, &gone], &[&taste]);
+    net.answer(ALICE, &path(&late), wiremock::ResponseTemplate::new(503));
+    net.answer(ALICE, &path(&gone), wiremock::ResponseTemplate::new(404));
+    alice.serial = 0;
+    let entry = alice.entry(&mycelium);
+    let node = Node::new(&net, database.open().await).await;
+    assert_eq!(node.pulse(&text(&entry)).await, accepted());
+    assert_eq!(node.sync().await, 1);
+    // What could be fetched is there. The rest waits.
+    assert!(node.result(&spore_url(&good)).await.is_ok());
+    let record = node.storage.domain(ALICE).await.unwrap().unwrap();
+    assert_eq!(record.sync_failures, 1);
+    assert_eq!(record.sync_error.as_deref(), Some("document_fetch_failed"));
+    assert!(record.sync_at_epoch_ms.unwrap() > now());
+    assert_eq!(node.sync().await, 0, "not before its time");
+    // Repeating the notice does not shorten the wait.
+    assert_eq!(node.pulse(&text(&entry)).await, duplicate());
+    let waiting = node.storage.domain(ALICE).await.unwrap().unwrap();
+    assert_eq!(waiting.sync_at_epoch_ms, record.sync_at_epoch_ms);
+    drop(node);
+
+    let node = Node::new(&net, database.open().await).await;
+    alice.host(&net, &late);
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    assert!(node.result(&spore_url(&late)).await.is_ok());
+    assert!(node.result(&spore_url(&gone)).await.is_err());
+    let record = node.storage.domain(ALICE).await.unwrap().unwrap();
+    assert_eq!((record.sync_at_epoch_ms, record.sync_failures), (None, 0));
+    let url = format!("{}/tastes", spore_url(&good));
+    assert_eq!(node.result(&url).await.unwrap()["counts"]["sweet"], 1);
+    drop(node);
+    database.finish().await;
+}
+
+#[tokio::test]
+async fn the_crawler_takes_only_what_it_asked_for() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let (asked, other) = (alice.spore("Asked", now()), alice.spore("Other", now()));
+    alice.publish(&net, &[&asked], &[]);
+    net.put(ALICE, &path(&asked), &text(&other));
+    let node = Node::new(&net, database.open().await).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    for spore in [&asked, &other] {
+        assert!(node.result(&spore_url(spore)).await.is_err());
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires scripts/test-postgres.sh"]
+async fn postgres_contract_storage_failure_is_an_internal_error() {
+    let database = Database::postgres().await;
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    alice.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    let Database::Postgres { url_secret, .. } = &database else {
+        panic!("made as postgres")
+    };
+    let pool = sqlx::PgPool::connect(url_secret).await.unwrap();
+    sqlx::query("DROP TABLE documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let tool = alice.spore("Tool", now());
+    assert_eq!(
+        node.pulse(&text(&tool)).await,
+        refused(500, "internal_error")
+    );
+    let result = node.result(&spore_url(&tool)).await;
+    assert_eq!(result, Err((500, "internal_error".into())));
+    drop(node);
+    database.finish().await;
+}
+
+// ── Bonds ──
+
+fn edge(from: &SpDoc, relation: &str, to: &SpDoc, depth: u32) -> Value {
+    json!({"from": hash(from), "relation": relation, "to": hash(to), "depth": depth})
+}
+
+#[tokio::test]
+async fn bonds_are_directed_edges_filtered_by_relation() {
+    let database = Database::redb();
+    let (_net, _alice, node, spores) = indexed(database.open().await, |alice| {
+        let strain = alice.spore("Strain", now());
+        let base = alice.bonded("Base", &[("follows", &strain)]);
+        let tool = alice.bonded("Tool", &[("follows", &strain), ("spawned_from", &base)]);
+        vec![strain, base, tool]
+    })
+    .await;
+    let [strain, base, tool] = spores.as_slice() else {
+        panic!("three spores")
+    };
+    let edges = async |spore: &SpDoc, query: &str| {
+        let url = format!("{}/bonds?{query}", spore_url(spore));
+        let mut result = node.result(&url).await.unwrap();
+        assert_eq!(result["truncated"], json!(query.contains("max_depth=1")));
+        result["edges"].take()
+    };
+
+    // The strain itself follows nothing, which must not hide the edge to it.
+    let found = edges(tool, "direction=outbound&relation=follows").await;
+    assert_eq!(found, json!([edge(tool, "follows", strain, 1)]));
+    let found = edges(tool, "").await;
+    let expected = json!([
+        edge(tool, "follows", strain, 1),
+        edge(tool, "spawned_from", base, 1),
+        edge(base, "follows", strain, 2),
+    ]);
+    assert_eq!(found, expected);
+    let both = "relation=follows&relation=spawned_from";
+    assert_eq!(edges(tool, both).await, expected);
+    let found = edges(tool, "relation=spawned_from").await;
+    assert_eq!(found, json!([edge(tool, "spawned_from", base, 1)]));
+    assert_eq!(edges(tool, "relation=absorbed_from").await, json!([]));
+    assert_eq!(
+        edges(tool, "max_depth=1").await.as_array().unwrap().len(),
+        2
+    );
+
+    let inbound = edges(strain, "direction=inbound&relation=follows").await;
+    let mut inbound: Vec<Value> = inbound.as_array().unwrap().clone();
+    inbound.sort_by_key(|edge| edge["from"] == json!(hash(tool)));
+    let expected = [
+        edge(base, "follows", strain, 1),
+        edge(tool, "follows", strain, 1),
+    ];
+    assert_eq!(inbound, expected);
+}
+
+#[tokio::test]
+async fn bonds_describe_the_spores_that_are_known() {
+    let database = Database::redb();
+    let (_net, alice, node, spores) = indexed(database.open().await, |alice| {
+        let unknown = alice.spore("Unknown", now());
+        vec![alice.bonded("Tool", &[("spawned_from", &unknown)])]
+    })
+    .await;
+    let tool = &spores[0];
+    let url = format!("{}/bonds", spore_url(tool));
+    let result = node.result(&url).await.unwrap();
+    assert_eq!(result["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["spores"],
+        json!([{
+            "uri": tool.uri(),
+            "domain": ALICE,
+            "id": "tool",
+            "name": "Tool",
+            "synopsis": "Tool for tests",
+            "intent": ["Testing"],
             "license": "MIT",
-            "author": "test.com",
-            "bonds": [],
-            "tree": {
-                "algorithm": "blob_tree_blake3_nfc",
-                "exclude_names": [],
-                "follow_rules": []
-            },
-            "signature": "ed25519.test"
+        }])
+    );
+    // Descendants of a spore that is not here can still be asked for.
+    let unknown = tool.core().bonds[0].uri.hash().unwrap();
+    let url = format!("/synapse/spore/{unknown}/bonds?direction=inbound");
+    let result = node.result(&url).await.unwrap();
+    assert_eq!(result["edges"][0]["from"], json!(hash(tool)));
+    drop(alice);
+}
+
+#[tokio::test]
+async fn the_configured_depth_is_the_limit() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let mut chain = vec![alice.spore("0", now())];
+    for index in 1..5 {
+        let parent = chain.last().unwrap();
+        let next = alice.bonded(&index.to_string(), &[("spawned_from", parent)]);
+        chain.push(next);
+    }
+    alice.publish(&net, &chain.iter().collect::<Vec<_>>(), &[]);
+    let config = config(|value| value["lineage"] = json!({"max_depth": 3}));
+    let node = Node::with(&net, database.open().await, config).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    for (query, depth, truncated) in [
+        ("", 3, true),
+        ("?max_depth=99", 3, true),
+        ("?max_depth=2", 2, true),
+    ] {
+        let url = format!("{}/bonds{query}", spore_url(&chain[4]));
+        let result = node.result(&url).await.unwrap();
+        assert_eq!(result["edges"].as_array().unwrap().len(), depth);
+        assert_eq!(result["truncated"], truncated);
+    }
+    let url = format!("{}/bonds", spore_url(&chain[2]));
+    assert_eq!(node.result(&url).await.unwrap()["truncated"], false);
+}
+
+// ── Tastes ──
+
+#[tokio::test]
+async fn an_old_taste_does_not_replace_a_later_one() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let (mut alice, mut bob) = (Author::new(ALICE), Author::new(BOB));
+    let tool = alice.spore("Tool", now());
+    alice.publish(&net, &[&tool], &[]);
+    bob.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    let start = now() - 1000;
+    let safe = bob.taste(tool.uri(), TasteVerdict::Safe, start);
+    let toxic = bob.taste(tool.uri(), TasteVerdict::Toxic, start + 10);
+    let own = alice.taste(tool.uri(), TasteVerdict::Sweet, start);
+
+    assert_eq!(node.pulse(&text(&toxic)).await, accepted());
+    assert_eq!(node.pulse(&text(&safe)).await, accepted());
+    assert_eq!(node.pulse(&text(&safe)).await, duplicate());
+    assert_eq!(node.pulse(&text(&own)).await, accepted());
+    let tastes = async |url: String| node.result(&url).await.unwrap();
+    let result = tastes(format!("{}/tastes", spore_url(&tool))).await;
+    assert_eq!(result["tastes"], json!([toxic.raw(), own.raw()]));
+    let counts = json!({"sweet": 1, "fresh": 0, "safe": 0, "rotten": 0, "toxic": 1});
+    assert_eq!(result["counts"], counts);
+
+    // The limit shortens the list and not the counts.
+    let result = tastes(format!("{}/tastes?limit=1", spore_url(&tool))).await;
+    assert_eq!(result["tastes"].as_array().unwrap().len(), 1);
+    assert_eq!(result["counts"], counts);
+
+    let about_domain = bob.taste(
+        &CmnUri::for_domain(alice.domain.clone()),
+        TasteVerdict::Fresh,
+        now(),
+    );
+    assert_eq!(node.pulse(&text(&about_domain)).await, accepted());
+    let result = tastes(format!("/synapse/cmn/{ALICE}/tastes")).await;
+    assert_eq!(result["counts"]["fresh"], 1);
+    assert_eq!(result["counts"]["toxic"], 1);
+}
+
+// ── The API as a whole ──
+
+#[tokio::test]
+async fn health_names_the_modules_that_run() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let instance = Bond::new(
+        BondRelation::Follows,
+        CmnUri::parse(&format!("cmn://cmn.dev/{}", Hash::of(b"strain-service"))).unwrap(),
+    );
+    let config = config(|value| value["bonds"] = json!([instance]));
+    let node = Node::with(&net, database.open().await, config).await;
+    let health = node.result("/health").await.unwrap();
+    assert_eq!(health["capabilities"], json!(["synapse"]));
+    let bonds = health["bonds"].as_array().unwrap();
+    assert_eq!(bonds.len(), 2);
+    assert_eq!(bonds[0]["id"], "strain-synapse");
+    assert_eq!(bonds[1], json!(instance));
+}
+
+#[tokio::test]
+async fn disabled_modules_answer_in_the_envelope() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let node = Node::new(&net, database.open().await).await;
+    for (url, code) in [
+        ("/synapse/search?q=tool", "search_unavailable"),
+        ("/synapse/search", "search_unavailable"),
+        ("/synapse/nostr", "relay_unavailable"),
+        ("/synapse/admin/status", "admin_unavailable"),
+    ] {
+        let (status, body) = node.get(url).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{url}");
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["retryable"], false);
+    }
+}
+
+#[tokio::test]
+async fn errors_of_the_router_are_in_the_envelope() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let config = config(|value| value["pulse"] = json!({"max_body_bytes": 16}));
+    let node = Node::with(&net, database.open().await, config).await;
+    assert_eq!(
+        node.result("/nothing").await,
+        Err((404, "route_not_found".into()))
+    );
+    assert_eq!(
+        node.pulse(&"x".repeat(17)).await,
+        refused(413, "body_too_large")
+    );
+    let result = node.result("/synapse/spore/%ff").await;
+    assert_eq!(result, Err((400, "request_invalid".into())));
+    let request = Request::get("/synapse/pulse").body(Body::empty()).unwrap();
+    let (status, headers, body) = node.send(request).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers[header::ALLOW], "POST");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    assert_eq!(body["error"]["code"], "method_not_allowed");
+    let url = format!("/synapse/spore/{}/bonds?relations=follows", Hash::of(b"x"));
+    assert_eq!(
+        node.result(&url).await,
+        Err((400, "parameter_invalid".into()))
+    );
+}
+
+#[tokio::test]
+async fn a_limited_request_says_when_to_return() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let config = config(|value| value["rate_limit"] = json!({"requests_per_second": 1}));
+    let node = Node::with(&net, database.open().await, config).await;
+    let mut limited = None;
+    // The second can change between two requests, but not between all of them.
+    for _ in 0..10 {
+        let request = Request::get("/health").body(Body::empty()).unwrap();
+        let (status, headers, body) = node.send(request).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some((headers, body));
         }
-    });
-    let spore_bytes = serde_json::to_vec(&spore_data).unwrap();
-
-    storage
-        .save_spore("b3.abc123", "test.com", &spore_bytes, &[])
-        .await
-        .unwrap();
-
-    // Retrieve the spore
-    let retrieved = storage.get_spore("b3.abc123").await.unwrap();
-    assert!(retrieved.is_some());
-
-    let retrieved_data: Value = serde_json::from_slice(&retrieved.unwrap()).unwrap();
-    assert_eq!(retrieved_data["spore"]["name"], "test-spore");
+    }
+    let (headers, body) = limited.unwrap();
+    assert_eq!(headers[header::RETRY_AFTER], "1");
+    assert_eq!(body["error"]["code"], "rate_limited");
 }
 
 #[tokio::test]
-async fn test_save_and_get_mycelium() {
-    let storage = create_test_storage();
-
-    // Save a test mycelium
-    let mycelium_data = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": "cmn://test.com",
-        "mycelium": {
-            "name": "Test Developer",
-            "synopsis": "A test mycelium",
-            "author": "test.com",
-            "updated_at_epoch_ms": 1737331200000_u64,
-            "spores": [],
-            "signature": "ed25519.test"
+async fn the_admin_status_needs_the_token() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    alice.publish(&net, &[&alice.spore("Tool", now())], &[]);
+    let config = config(|value| value["admin_token_secret"] = json!("s3cret"));
+    let node = Node::with(&net, database.open().await, config).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    let ask = async |token: Option<&str>| {
+        let mut request = Request::get("/synapse/admin/status");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, token);
         }
-    });
-    let mycelium_bytes = serde_json::to_vec(&mycelium_data).unwrap();
+        node.send(request.body(Body::empty()).unwrap()).await
+    };
+    for token in [None, Some("Bearer wrong"), Some("s3cret"), Some("Bearer ")] {
+        assert_eq!(ask(token).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _, body) = ask(Some("Bearer s3cret")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["counts"]["spores"], 1);
+    assert_eq!(body["result"]["domains"][0]["domain"], ALICE);
+    assert_eq!(body["result"]["queues"]["search_index"], 1);
+}
 
-    storage
-        .save_mycelium("test.com", &mycelium_bytes, "test_public_key", "b3.def456")
+/// The contract is what the client in cmn-substrate reads.
+#[tokio::test]
+async fn the_client_of_the_library_understands_the_answers() {
+    use substrate::client::synapse::SynapseClient;
+
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    let base = alice.spore("Base", now());
+    let tool = alice.bonded("Tool", &[("spawned_from", &base)]);
+    let taste = alice.taste(tool.uri(), TasteVerdict::Fresh, now());
+    let mycelium = alice.publish(&net, &[&base], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = create_router(Arc::clone(&node.state));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = SynapseClient::new(net.client(), &format!("http://{address}"), None);
+
+    let receipt = client.pulse(tool.raw()).await.unwrap();
+    assert_eq!(
+        (receipt.status.as_str(), &receipt.uri),
+        ("accepted", tool.uri())
+    );
+    let receipt = client.pulse(tool.raw()).await.unwrap();
+    assert_eq!(receipt.status, "duplicate");
+    client.pulse(taste.raw()).await.unwrap();
+
+    let stored = client.spore(&hash(&tool)).await.unwrap();
+    assert_eq!(stored.document, *tool.raw());
+    assert_eq!(stored.hosts, [alice.domain.clone()]);
+    CheckedCapsule::<SporeCore>::check(stored.document, Some(tool.uri())).unwrap();
+    let stored = client.mycelium(&hash(&mycelium)).await.unwrap();
+    assert_eq!(stored.document, *mycelium.raw());
+    assert_eq!(
+        client.taste(&hash(&taste)).await.unwrap().document,
+        *taste.raw()
+    );
+    let entry = client.domain_entry(&alice.domain).await.unwrap();
+    assert!(VerifiedDomain::verify(entry.document, &alice.domain).is_ok());
+
+    let relations = [BondRelation::SpawnedFrom];
+    let bonds = client
+        .bonds(&hash(&tool), BondDirection::Outbound, &relations, 5)
         .await
         .unwrap();
+    assert_eq!(bonds.edges.len(), 1);
+    assert_eq!(
+        (&bonds.edges[0].from, &bonds.edges[0].to),
+        (&hash(&tool), &hash(&base))
+    );
+    assert!(!bonds.truncated);
+    assert_eq!(bonds.spores.len(), 2);
 
-    // Retrieve the mycelium
-    let retrieved = storage.get_mycelium("test.com").await.unwrap();
-    assert!(retrieved.is_some());
-
-    let retrieved_data: Value = serde_json::from_slice(&retrieved.unwrap()).unwrap();
-    assert_eq!(retrieved_data["mycelium"]["name"], "Test Developer");
+    let reports = client.spore_tastes(&hash(&tool)).await.unwrap();
+    assert_eq!(reports.tastes, [taste.raw().clone()]);
+    assert_eq!(reports.counts[&TasteVerdict::Fresh], 1);
+    let error = client.spore(&Hash::of(b"missing")).await.unwrap_err();
+    assert_eq!(error.http_status(), Some(404));
+    server.abort();
 }
 
 #[tokio::test]
-async fn test_domain_spores() {
-    let storage = create_test_storage();
-
-    // Save multiple spores for the same domain
-    let spore1 = serde_json::json!({"test": "data1"});
-    let spore2 = serde_json::json!({"test": "data2"});
-
-    storage
-        .save_spore(
-            "b3.hash1",
-            "test.com",
-            &serde_json::to_vec(&spore1).unwrap(),
-            &[],
-        )
+async fn nostr_and_http_share_one_way_in() {
+    let database = Database::redb();
+    let net = Net::start().await;
+    let mut alice = Author::new(ALICE);
+    alice.publish(&net, &[], &[]);
+    let node = Node::new(&net, database.open().await).await;
+    let tool = text(&alice.spore("Tool", now()));
+    let receipt = node
+        .pipeline
+        .ingest(tool.as_bytes(), Channel::Nostr, None)
         .await
         .unwrap();
-
-    storage
-        .save_spore(
-            "b3.hash2",
-            "test.com",
-            &serde_json::to_vec(&spore2).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    // Get all spores for the domain
-    let spores = storage.get_domain_spores("test.com").await.unwrap();
-    assert_eq!(spores.len(), 2);
-    assert!(spores.contains(&"b3.hash1".to_string()));
-    assert!(spores.contains(&"b3.hash2".to_string()));
-}
-
-#[tokio::test]
-async fn test_lineage_tracking() {
-    let storage = create_test_storage();
-    let parent_hash = substrate::compute_blake3_hash(b"lineage-parent");
-    let child1_hash = substrate::compute_blake3_hash(b"lineage-child1");
-    let grandchild_hash = substrate::compute_blake3_hash(b"lineage-grandchild");
-
-    // Create a spore lineage:
-    // parent
-    //   └─> child1
-    //        └─> grandchild
-
-    let parent = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": format!("cmn://test.com/{}", parent_hash),
-        "spore": {
-            "name": "parent",
-            "author": "test.com",
-            "bonds": [],
-            "signature": "ed25519.test"
-        },
-    });
-
-    let child1 = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": format!("cmn://test.com/{}", child1_hash),
-        "spore": {
-            "name": "child1",
-            "author": "test.com",
-            "bonds": [{"uri": format!("cmn://test.com/{}", parent_hash)}],
-            "signature": "ed25519.test"
-        },
-    });
-
-    let grandchild = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": format!("cmn://test.com/{}", grandchild_hash),
-        "spore": {
-            "name": "grandchild",
-            "author": "test.com",
-            "bonds": [{"uri": format!("cmn://test.com/{}", child1_hash)}],
-            "signature": "ed25519.test"
-        },
-    });
-
-    // Save spores with bonds
-    storage
-        .save_spore(
-            &parent_hash,
-            "test.com",
-            &serde_json::to_vec(&parent).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    storage
-        .save_spore(
-            &child1_hash,
-            "test.com",
-            &serde_json::to_vec(&child1).unwrap(),
-            &[SporeBond {
-                uri: format!("cmn://test.com/{}", parent_hash),
-                relation: BondRelation::SpawnedFrom,
-            }],
-        )
-        .await
-        .unwrap();
-
-    storage
-        .save_spore(
-            &grandchild_hash,
-            "test.com",
-            &serde_json::to_vec(&grandchild).unwrap(),
-            &[SporeBond {
-                uri: format!("cmn://test.com/{}", child1_hash),
-                relation: BondRelation::SpawnedFrom,
-            }],
-        )
-        .await
-        .unwrap();
-
-    // Get lineage of parent
-    let lineage = storage.get_spore_lineage(&parent_hash, 10).await.unwrap();
-
-    // Should contain child1 and grandchild
-    assert_eq!(lineage.nodes.len(), 2);
-    // Extract hash from URI (e.g., "cmn://test.com/b3...." -> "b3....")
-    let hashes: Vec<&str> = lineage
-        .nodes
-        .iter()
-        .filter_map(|node| node.uri.rsplit('/').next())
-        .collect();
-    assert!(hashes.contains(&child1_hash.as_str()));
-    assert!(hashes.contains(&grandchild_hash.as_str()));
-}
-
-#[tokio::test]
-async fn test_lineage_max_depth() {
-    let storage = create_test_storage();
-
-    // Create a deeper lineage chain
-    let chain: Vec<String> = (0..4)
-        .map(|i| substrate::compute_blake3_hash(format!("lineage-level-{i}").as_bytes()))
-        .collect();
-
-    for i in 0..chain.len() {
-        let bonds: Vec<SporeBond> = if i > 0 {
-            vec![SporeBond {
-                uri: format!("cmn://test.com/{}", chain[i - 1]),
-                relation: BondRelation::SpawnedFrom,
-            }]
-        } else {
-            vec![]
-        };
-
-        let spore = serde_json::json!({
-            "protocol": "cmn/1",
-            "spore": {
-                "name": format!("level{}", i),
-                "author": "test.com",
-                "signature": "ed25519.test"
-            },
-        });
-
-        storage
-            .save_spore(
-                chain[i].as_str(),
-                "test.com",
-                &serde_json::to_vec(&spore).unwrap(),
-                &bonds,
-            )
-            .await
-            .unwrap();
-    }
-
-    // Test with max_depth = 2
-    let lineage = storage.get_spore_lineage(&chain[0], 2).await.unwrap();
-    assert_eq!(lineage.nodes.len(), 2); // level1 and level2
-    assert!(lineage.max_depth_reached); // Should have more nodes beyond depth 2
-
-    // Test with unlimited depth (max_depth = 0)
-    let lineage = storage.get_spore_lineage(&chain[0], 0).await.unwrap();
-    assert_eq!(lineage.nodes.len(), 3); // level1, level2, level3
-    assert!(!lineage.max_depth_reached); // No limit, so all nodes returned
-}
-
-#[tokio::test]
-async fn test_mycelium_retry_tracking() {
-    let storage = create_test_storage();
-
-    // Mark a domain as failed
-    storage
-        .mark_mycelium_failed("failed.com", "Connection timeout")
-        .await
-        .unwrap();
-
-    // Wait for a short time to ensure the retry time has passed
-    // (first retry is after 1 minute, but we'll sleep a bit to test the mechanism)
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-    // Note: In redb implementation, next_retry_at is set to now + duration,
-    // so we need to wait or check the data was stored correctly
-    // For this test, we'll just verify the domain was marked as failed
-    // by checking it exists in the storage with failed status
-
-    // Try to get the mycelium - should return None since it's failed
-    let result = storage.get_mycelium("failed.com").await.unwrap();
-    assert!(result.is_none(), "Failed mycelium should not be returned");
-}
-
-#[tokio::test]
-async fn test_content_addressable_lookup() {
-    let storage = create_test_storage();
-
-    // Save the same hash from different domains
-    let spore1 = serde_json::json!({"name": "from-domain1"});
-    let spore2 = serde_json::json!({"name": "from-domain2"});
-
-    storage
-        .save_spore(
-            "b3.samehash",
-            "domain1.com",
-            &serde_json::to_vec(&spore1).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    storage
-        .save_spore(
-            "b3.samehash",
-            "domain2.com",
-            &serde_json::to_vec(&spore2).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    // Content-addressable lookup should return one of them
-    let retrieved = storage.get_spore("b3.samehash").await.unwrap();
-    assert!(retrieved.is_some());
-}
-
-#[tokio::test]
-async fn test_tls_cert_storage() {
-    let storage = create_test_storage();
-
-    let domains = vec!["example.com".to_string(), "test.com".to_string()];
-    let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 90);
-
-    storage
-        .save_cert(&domains, "cert_pem_data", "key_pem_data", expires_at, false)
-        .await
-        .unwrap();
-
-    let retrieved = storage.get_cert(&domains).await.unwrap();
-    assert!(retrieved.is_some());
-
-    let cert = retrieved.unwrap();
-    assert_eq!(cert.cert_pem, "cert_pem_data");
-    assert_eq!(cert.key_pem_secret, "key_pem_data");
-    assert!(!cert.self_signed);
-}
-
-#[tokio::test]
-async fn test_cross_domain_references() {
-    let storage = create_test_storage();
-
-    // Create spores from different domains that bond to each other
-    let domain1_spore = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": "cmn://domain1.com/b3.hash1",
-        "spore": {
-            "name": "domain1-spore",
-            "author": "domain1.com",
-            "bonds": [],
-            "signature": "ed25519.test"
-        },
-    });
-
-    let domain2_spore = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": "cmn://domain2.com/b3.hash2",
-        "spore": {
-            "name": "domain2-spore",
-            "author": "domain2.com",
-            "bonds": [{"uri": "cmn://domain1.com/b3.hash1"}],
-            "signature": "ed25519.test"
-        },
-    });
-
-    storage
-        .save_spore(
-            "b3.hash1",
-            "domain1.com",
-            &serde_json::to_vec(&domain1_spore).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    storage
-        .save_spore(
-            "b3.hash2",
-            "domain2.com",
-            &serde_json::to_vec(&domain2_spore).unwrap(),
-            &[SporeBond {
-                uri: "cmn://domain1.com/b3.hash1".to_string(),
-                relation: BondRelation::SpawnedFrom,
-            }],
-        )
-        .await
-        .unwrap();
-
-    // Check lineage across domains
-    let lineage = storage.get_spore_lineage("b3.hash1", 10).await.unwrap();
-    assert_eq!(lineage.nodes.len(), 1);
-    assert_eq!(lineage.nodes[0].uri, "cmn://domain2.com/b3.hash2");
-    let spawned = lineage.nodes[0]
-        .refs
-        .iter()
-        .find(|r| r.relation == "spawned_from");
-    assert!(spawned.is_some(), "Missing spawned_from ref");
-    assert_eq!(spawned.unwrap().uri, "cmn://domain1.com/b3.hash1");
-}
-
-#[tokio::test]
-async fn test_spore_hosts() {
-    let storage = create_test_storage();
-
-    // Save the same hash from multiple domains (mirrors/forks)
-    let spore1 = serde_json::json!({"name": "original"});
-    let spore2 = serde_json::json!({"name": "fork"});
-    let spore3 = serde_json::json!({"name": "mirror"});
-
-    storage
-        .save_spore(
-            "b3.samehash",
-            "original.com",
-            &serde_json::to_vec(&spore1).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    storage
-        .save_spore(
-            "b3.samehash",
-            "fork.org",
-            &serde_json::to_vec(&spore2).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    storage
-        .save_spore(
-            "b3.samehash",
-            "mirror.net",
-            &serde_json::to_vec(&spore3).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    // Get all hosts for this spore
-    let hosts = storage.get_spore_hosts("b3.samehash").await.unwrap();
-    assert_eq!(hosts.len(), 3);
-    assert!(hosts.contains(&"original.com".to_string()));
-    assert!(hosts.contains(&"fork.org".to_string()));
-    assert!(hosts.contains(&"mirror.net".to_string()));
-}
-
-#[tokio::test]
-async fn test_spore_ancestors() {
-    let storage = create_test_storage();
-    let lib_a_hash = substrate::compute_blake3_hash(b"ancestor-lib-a");
-    let lib_b_hash = substrate::compute_blake3_hash(b"ancestor-lib-b");
-    let app_hash = substrate::compute_blake3_hash(b"ancestor-app");
-
-    // Create a dependency chain:
-    // lib-a (no deps)
-    // lib-b (depends on lib-a)
-    // app (depends on both lib-a and lib-b)
-
-    let lib_a = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": format!("cmn://base.com/{}", lib_a_hash),
-        "spore": {
-            "name": "lib-a",
-            "author": "base.com",
-            "bonds": [],
-            "signature": "ed25519.test"
-        },
-    });
-
-    let lib_b = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": format!("cmn://base.com/{}", lib_b_hash),
-        "spore": {
-            "name": "lib-b",
-            "author": "base.com",
-            "bonds": [{"uri": format!("cmn://base.com/{}", lib_a_hash)}],
-            "signature": "ed25519.test"
-        },
-    });
-
-    let app = serde_json::json!({
-        "protocol": "cmn/1",
-        "uri": format!("cmn://app.com/{}", app_hash),
-        "spore": {
-            "name": "app",
-            "author": "app.com",
-            "bonds": [
-                {"uri": format!("cmn://base.com/{}", lib_a_hash)},
-                {"uri": format!("cmn://base.com/{}", lib_b_hash)}
-            ],
-            "signature": "ed25519.test"
-        },
-    });
-
-    storage
-        .save_spore(
-            &lib_a_hash,
-            "base.com",
-            &serde_json::to_vec(&lib_a).unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    storage
-        .save_spore(
-            &lib_b_hash,
-            "base.com",
-            &serde_json::to_vec(&lib_b).unwrap(),
-            &[SporeBond {
-                uri: format!("cmn://base.com/{}", lib_a_hash),
-                relation: BondRelation::DependsOn,
-            }],
-        )
-        .await
-        .unwrap();
-
-    storage
-        .save_spore(
-            &app_hash,
-            "app.com",
-            &serde_json::to_vec(&app).unwrap(),
-            &[
-                SporeBond {
-                    uri: format!("cmn://base.com/{}", lib_a_hash),
-                    relation: BondRelation::DependsOn,
-                },
-                SporeBond {
-                    uri: format!("cmn://base.com/{}", lib_b_hash),
-                    relation: BondRelation::DependsOn,
-                },
-            ],
-        )
-        .await
-        .unwrap();
-
-    // Get ancestors of app
-    let ancestors = storage.get_spore_ancestors(&app_hash, 10).await.unwrap();
-
-    // Should find both direct dependencies (lib-a, lib-b) and transitive (lib-a via lib-b)
-    assert!(ancestors.nodes.len() >= 2);
-    // Extract hash from URI (e.g., "cmn://base.com/b3...." -> "b3....")
-    let hashes: Vec<&str> = ancestors
-        .nodes
-        .iter()
-        .filter_map(|node| node.uri.rsplit('/').next())
-        .collect();
-    assert!(hashes.contains(&lib_a_hash.as_str()));
-    assert!(hashes.contains(&lib_b_hash.as_str()));
-}
-
-// ============================================================================
-// Pulse endpoint tests with CMN_PUBLIC_KEY_OVERRIDE mocking
-// ============================================================================
-
-mod pulse_tests {
-    use super::*;
-    use axum::http::header::CONTENT_TYPE;
-    use ed25519_dalek::{Signer, SigningKey};
-    use serial_test::serial;
-
-    /// Helper to generate a test keypair and return (signing_key, public_key_b58)
-    fn generate_test_keypair() -> (SigningKey, String) {
-        let secret_bytes: [u8; 32] = [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32,
-        ];
-        let signing_key = SigningKey::from_bytes(&secret_bytes);
-        let public_key_b58 = bs58::encode(signing_key.verifying_key().to_bytes()).into_string();
-        (signing_key, public_key_b58)
-    }
-
-    /// Helper to sign data with JCS canonicalization
-    fn sign_jcs(signing_key: &SigningKey, data: &serde_json::Value) -> String {
-        let canonical = serde_jcs::to_string(data).unwrap();
-        let signature = signing_key.sign(canonical.as_bytes());
-        format!(
-            "ed25519.{}",
-            bs58::encode(signature.to_bytes()).into_string()
-        )
-    }
-
-    /// Create a signed mycelium payload for testing
-    fn create_signed_mycelium(
-        signing_key: &SigningKey,
-        domain: &str,
-    ) -> (serde_json::Value, String) {
-        let now = now_epoch_ms();
-        let public_key_b58 = bs58::encode(signing_key.verifying_key().to_bytes()).into_string();
-        let key = format!("ed25519.{}", public_key_b58);
-
-        // Build typed struct first, then serialize — ensures signed bytes match
-        // what the verification pipeline sees (includes all default fields).
-        let core = substrate::MyceliumCore {
-            name: "Test Mycelium".into(),
-            synopsis: "A test mycelium for integration tests".into(),
-            domain: domain.into(),
-            key: key.clone(),
-            bio: String::new(),
-            nutrients: Vec::new(),
-            updated_at_epoch_ms: now,
-            spores: Vec::new(),
-            tastes: Vec::new(),
-        };
-        let core_value = serde_json::to_value(&core).unwrap();
-        let core_signature = sign_jcs(signing_key, &core_value);
-
-        let mut payload = substrate::Mycelium {
-            schema: substrate::MYCELIUM_SCHEMA.to_string(),
-            capsule: substrate::MyceliumCapsule {
-                uri: String::new(),
-                core,
-                core_signature,
-            },
-            capsule_signature: String::new(),
-        };
-
-        let mycelium_hash = payload.computed_uri_hash().unwrap();
-        payload.capsule.uri = format!("cmn://{}/mycelium/{}", domain, mycelium_hash);
-        let capsule_value = serde_json::to_value(&payload.capsule).unwrap();
-        payload.capsule_signature = sign_jcs(signing_key, &capsule_value);
-        let capsule_signature = payload.capsule_signature.clone();
-        let payload = serde_json::to_value(&payload).unwrap();
-
-        (payload, capsule_signature)
-    }
-
-    /// Create a signed spore payload for testing.
-    /// Uses typed structs to ensure JCS-canonicalized bytes match what the
-    /// verification pipeline produces after deserializing.
-    fn create_signed_spore(
-        signing_key: &SigningKey,
-        domain: &str,
-        hash: &str,
-    ) -> serde_json::Value {
-        let public_key_b58 = bs58::encode(signing_key.verifying_key().to_bytes()).into_string();
-        let key = format!("ed25519.{}", public_key_b58);
-
-        let core = substrate::SporeCore {
-            id: "test-spore".into(),
-            name: "Test Spore".into(),
-            version: String::new(),
-            domain: domain.into(),
-            key: key.clone(),
-            synopsis: "A test spore".into(),
-            intent: vec!["Initial release".into()],
-            license: "MIT".into(),
-            mutations: Vec::new(),
-            size_bytes: 0,
-            updated_at_epoch_ms: now_epoch_ms(),
-            bonds: Vec::new(),
-            tree: substrate::SporeTree {
-                algorithm: "blob_tree_blake3_nfc".into(),
-                exclude_names: Vec::new(),
-                follow_rules: Vec::new(),
-            },
-        };
-        let core_value = serde_json::to_value(&core).unwrap();
-        let core_signature = sign_jcs(signing_key, &core_value);
-
-        let mut payload = substrate::Spore {
-            schema: substrate::SPORE_SCHEMA.to_string(),
-            capsule: substrate::SporeCapsule {
-                uri: format!("cmn://{}/{}", domain, hash),
-                core,
-                core_signature,
-                dist: vec![substrate::SporeDist {
-                    kind: substrate::DistKind::Archive,
-                    filename: Some("test.tar.zst".into()),
-                    url: None,
-                    git_ref: None,
-                    cid: None,
-                    extra: Default::default(),
-                }],
-            },
-            capsule_signature: String::new(),
-        };
-        let capsule_value = serde_json::to_value(&payload.capsule).unwrap();
-        payload.capsule_signature = sign_jcs(signing_key, &capsule_value);
-
-        serde_json::to_value(&payload).unwrap()
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_pulse_mycelium_with_key_override() {
-        let (signing_key, public_key_b58) = generate_test_keypair();
-        let domain = "test-pulse.local";
-
-        let public_key = format!("ed25519.{}", public_key_b58);
-        if support::run_with_key_override(&public_key) {
-            return;
-        }
-
-        let app = create_test_app().await;
-
-        let (payload, _) = create_signed_mycelium(&signing_key, domain);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 10000)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(status, StatusCode::OK, "Response: {:?}", json);
-        assert_eq!(json["kind"], "result", "Response: {:?}", json);
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_pulse_spore_with_key_override() {
-        let (signing_key, public_key_b58) = generate_test_keypair();
-        let domain = "test-spore-pulse.local";
-        let hash = "b3.abc123def456";
-
-        let public_key = format!("ed25519.{}", public_key_b58);
-        if support::run_with_key_override(&public_key) {
-            return;
-        }
-
-        let app = create_test_app().await;
-
-        let payload = create_signed_spore(&signing_key, domain, hash);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 10000)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(status, StatusCode::OK, "Response: {:?}", json);
-        assert_eq!(json["kind"], "result", "Response: {:?}", json);
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_pulse_invalid_signature_rejected() {
-        let (_signing_key, public_key_b58) = generate_test_keypair();
-        let domain = "test-invalid-sig.local";
-
-        let public_key = format!("ed25519.{}", public_key_b58);
-        if support::run_with_key_override(&public_key) {
-            return;
-        }
-
-        let app = create_test_app().await;
-
-        // Create payload with invalid signature (using a different key)
-        let other_key = SigningKey::from_bytes(&[99u8; 32]);
-        let (payload, _) = create_signed_mycelium(&other_key, domain);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 10000)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(
-            status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Response: {:?}",
-            json
-        );
-        assert_eq!(
-            json["error"]["code"], "invalid_signature",
-            "Response: {:?}",
-            json
-        );
-    }
-
-    #[tokio::test]
-    async fn test_pulse_missing_schema_rejected() {
-        let app = create_test_app().await;
-
-        // Create payload without $schema field
-        let payload = serde_json::json!({
-            "capsule": { "uri": "cmn://test.local" }
-        });
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 10000)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(status, StatusCode::BAD_REQUEST, "Response: {:?}", json);
-        assert_eq!(
-            json["error"]["code"], "invalid_capsule",
-            "Response: {:?}",
-            json
-        );
-        assert!(
-            json["error"]["hint"]
-                .as_str()
-                .is_some_and(|h| !h.is_empty()),
-            "Response: {:?}",
-            json
-        );
-    }
-
-    #[tokio::test]
-    async fn test_pulse_missing_uri_rejected() {
-        let app = create_test_app().await;
-
-        let payload = serde_json::json!({
-            "$schema": "https://cmn.dev/schemas/v1/mycelium.json",
-            "capsule": {}
-        });
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 10000)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(status, StatusCode::BAD_REQUEST, "Response: {:?}", json);
-        assert_eq!(
-            json["error"]["code"], "invalid_capsule",
-            "Response: {:?}",
-            json
-        );
-        assert!(
-            json["error"]["hint"]
-                .as_str()
-                .is_some_and(|h| !h.is_empty()),
-            "Response: {:?}",
-            json
-        );
-    }
-
-    /// Create a signed mycelium payload with an explicit updated_at_epoch_ms timestamp
-    fn create_signed_mycelium_at(
-        signing_key: &SigningKey,
-        domain: &str,
-        updated_at: u64,
-    ) -> serde_json::Value {
-        create_signed_mycelium_at_with_synopsis(signing_key, domain, updated_at, "clock skew test")
-    }
-
-    fn create_signed_mycelium_at_with_synopsis(
-        signing_key: &SigningKey,
-        domain: &str,
-        updated_at: u64,
-        synopsis: &str,
-    ) -> serde_json::Value {
-        let public_key_b58 = bs58::encode(signing_key.verifying_key().to_bytes()).into_string();
-        let key = format!("ed25519.{}", public_key_b58);
-
-        // Build typed struct first, serialize, then sign — ensures JCS matches
-        let core = substrate::MyceliumCore {
-            name: "Test Mycelium".into(),
-            synopsis: synopsis.into(),
-            domain: domain.into(),
-            key: key.clone(),
-            bio: String::new(),
-            nutrients: Vec::new(),
-            updated_at_epoch_ms: updated_at,
-            spores: Vec::new(),
-            tastes: Vec::new(),
-        };
-        let core_value = serde_json::to_value(&core).unwrap();
-        let core_signature = sign_jcs(signing_key, &core_value);
-
-        let mut payload = substrate::Mycelium {
-            schema: substrate::MYCELIUM_SCHEMA.to_string(),
-            capsule: substrate::MyceliumCapsule {
-                uri: String::new(),
-                core,
-                core_signature,
-            },
-            capsule_signature: String::new(),
-        };
-        let mycelium_hash = payload.computed_uri_hash().unwrap();
-        payload.capsule.uri = format!("cmn://{}/mycelium/{}", domain, mycelium_hash);
-        let capsule_value = serde_json::to_value(&payload.capsule).unwrap();
-        payload.capsule_signature = sign_jcs(signing_key, &capsule_value);
-
-        serde_json::to_value(&payload).unwrap()
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_pulse_timestamp_far_future_rejected() {
-        let (signing_key, public_key_b58) = generate_test_keypair();
-        let domain = "test-clock-skew-reject.local";
-
-        let public_key = format!("ed25519.{}", public_key_b58);
-        if support::run_with_key_override(&public_key) {
-            return;
-        }
-
-        let app = create_test_app().await;
-
-        // max_clock_skew is 300s (from ensure_test_config).
-        // Set updated_at to now + 10 minutes (600s) — well beyond tolerance.
-        let future_ts = now_epoch_ms() + 600 * 1000;
-        let payload = create_signed_mycelium_at(&signing_key, domain, future_ts);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 10000)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(
-            status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Response: {:?}",
-            json
-        );
-        assert_eq!(
-            json["error"]["code"], "timestamp_future",
-            "Response: {:?}",
-            json
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_pulse_timestamp_within_skew_accepted() {
-        let (signing_key, public_key_b58) = generate_test_keypair();
-        let domain = "test-clock-skew-accept.local";
-
-        let public_key = format!("ed25519.{}", public_key_b58);
-        if support::run_with_key_override(&public_key) {
-            return;
-        }
-
-        let app = create_test_app().await;
-
-        // Set updated_at to now + 2 minutes (120s) — within the 300s tolerance
-        let near_future_ts = now_epoch_ms() + 120 * 1000;
-        let payload = create_signed_mycelium_at(&signing_key, domain, near_future_ts);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 10000)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-
-        // Should be accepted (200 OK), not rejected for clock skew
-        assert_eq!(status, StatusCode::OK, "Response: {:?}", json);
-        assert_eq!(json["kind"], "result", "Response: {:?}", json);
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_pulse_mycelium_duplicate_same_timestamp_same_hash() {
-        let (signing_key, public_key_b58) = generate_test_keypair();
-        let domain = "test-mycelium-dup.local";
-
-        let public_key = format!("ed25519.{}", public_key_b58);
-        if support::run_with_key_override(&public_key) {
-            return;
-        }
-
-        let app = create_test_app().await;
-        let ts = now_epoch_ms();
-        let payload = create_signed_mycelium_at_with_synopsis(&signing_key, domain, ts, "v1");
-
-        let response1 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status1 = response1.status();
-        let body1 = axum::body::to_bytes(response1.into_body(), 10000)
-            .await
-            .unwrap();
-        let json1: Value = serde_json::from_slice(&body1).unwrap();
-        assert_eq!(status1, StatusCode::OK, "Response: {:?}", json1);
-        assert_eq!(
-            json1["result"]["action"], "indexed",
-            "Response: {:?}",
-            json1
-        );
-
-        let response2 = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status2 = response2.status();
-        let body2 = axum::body::to_bytes(response2.into_body(), 10000)
-            .await
-            .unwrap();
-        let json2: Value = serde_json::from_slice(&body2).unwrap();
-        assert_eq!(status2, StatusCode::CONFLICT, "Response: {:?}", json2);
-        assert_eq!(
-            json2["error"]["code"], "version_not_newer",
-            "Response: {:?}",
-            json2
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_pulse_mycelium_conflict_same_timestamp_different_hash() {
-        let (signing_key, public_key_b58) = generate_test_keypair();
-        let domain = "test-mycelium-conflict.local";
-
-        let public_key = format!("ed25519.{}", public_key_b58);
-        if support::run_with_key_override(&public_key) {
-            return;
-        }
-
-        let app = create_test_app().await;
-        let ts = now_epoch_ms();
-        let payload_v1 = create_signed_mycelium_at_with_synopsis(&signing_key, domain, ts, "v1");
-        let payload_v2 = create_signed_mycelium_at_with_synopsis(&signing_key, domain, ts, "v2");
-
-        let response1 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload_v1).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status1 = response1.status();
-        let body1 = axum::body::to_bytes(response1.into_body(), 10000)
-            .await
-            .unwrap();
-        let json1: Value = serde_json::from_slice(&body1).unwrap();
-        assert_eq!(status1, StatusCode::OK, "Response: {:?}", json1);
-        assert_eq!(
-            json1["result"]["action"], "indexed",
-            "Response: {:?}",
-            json1
-        );
-
-        let response2 = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/synapse/pulse")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_string(&payload_v2).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status2 = response2.status();
-        let body2 = axum::body::to_bytes(response2.into_body(), 10000)
-            .await
-            .unwrap();
-        let json2: Value = serde_json::from_slice(&body2).unwrap();
-        assert_eq!(status2, StatusCode::CONFLICT, "Response: {:?}", json2);
-        assert_eq!(
-            json2["error"]["code"], "version_not_newer",
-            "Response: {:?}",
-            json2
-        );
-    }
+    assert_eq!(receipt.status, synapse::ingest::Status::Accepted);
+    assert_eq!(node.pulse(&tool).await, duplicate());
 }

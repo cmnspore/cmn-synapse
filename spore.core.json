@@ -1,67 +1,58 @@
 {
   "$schema": "https://cmn.dev/schemas/v1/spore-core.json",
+  "cmn": "v1/spore-core",
   "id": "cmn-synapse",
-  "name": "CMN Synapse",
-  "version": "0.3.2",
   "domain": "cmn.dev",
-  "key": "ed25519.7BmCWmBb2YeUWR7pmHvwAvi9wRm96VpZsJvZFSTfc2Uu",
+  "name": "CMN Synapse",
+  "version": "0.4.0",
   "synopsis": "The reference CMN indexer — ingests signed manifests, indexes spores and myceliums, serves discovery queries, and syncs across instances via Nostr.",
   "intent": [
-    "Deliver a federated indexer implementing the Synapse protocol with verifiable ingestion and synchronization: HTTP/HTTPS serving, certificate automation, signed pulse processing, background crawling, relay-based cross-instance sync, and optional vector/graph query acceleration",
+    "Deliver a federated indexer implementing the Synapse protocol with verifiable ingestion and synchronization: HTTP and HTTPS serving, certificate automation, signed pulse processing, background crawling, relay-based exchange between nodes, and optional semantic search",
     "Enable decentralized spore discovery — anyone can run a Synapse instance, index spores from any domain, and be queried by hypha or any CMN-aware agent"
   ],
   "license": "MIT",
   "mutations": [
-    "Serve TLS through aws-lc-rs and keep time with jiff instead of chrono",
-    "Build on agent-first-data 0.39.1 and cmn-substrate 0.5.1",
-    "Upgrade all dependencies to their latest compatible versions"
+    "Break compatibility with every earlier release: databases, configurations, and responses from before are refused or different",
+    "Take every document through one pipeline, whether it comes from a pulse, a Nostr event, or the crawler, and store its text unchanged",
+    "Remember cmn.json and its pin across restarts, and let no pulse of a third party delay the domain itself",
+    "Count only the latest taste report of each domain about a target; an older report never replaces a later one",
+    "Answer bond queries with directed edges, filtered by the relation of each edge",
+    "Index for search in the background, keep a spore while any domain lists it, and refuse an index of another model",
+    "Renew ACME certificates while running, accept other ACME directories and certificate files, and redirect only to configured hosts",
+    "Forward taste reports over Nostr, support several filters per request, and return the newest events first",
+    "Answer every error in the envelope, protect the admin status with a token, and report the running modules in /health",
+    "Refuse unknown configuration keys, and list no public Nostr relays by default"
   ],
   "bonds": [
     {
       "relation": "follows",
-      "uri": "cmn://cmn.dev/b3.663dKNmX8HP8T4WWQudXe9Eo4cNedjJJzRjqVSg5KwB4",
-      "id": "strain-service",
-      "reason": "Deployed HTTP service — declares base URLs in service.json and provides GET /health"
-    },
-    {
-      "relation": "follows",
-      "uri": "cmn://cmn.dev/b3.BcbTSu1t1bwY2GQG8tXeFXyykZFj7E1HL2eWVw189cmo",
+      "uri": "cmn://cmn.dev/b3.ELJSMQW2SqRp1b6n6qMCFPRuZZBcSVNAc8j17786xd8b",
       "id": "strain-synapse",
       "reason": "Implements the Synapse protocol — pulse ingestion, spore retrieval, lineage traversal, mycelium listing"
     },
     {
       "relation": "follows",
-      "uri": "cmn://cmn.dev/b3.CcKCjWncc7gbttaxW6hsPtRfiqCSV3L4TQoeqDnbLV5w",
+      "uri": "cmn://cmn.dev/b3.2yunrUBY3D83v3XZUCHzeqjkkSkTrUupcs84HzyhS3k2",
       "id": "strain-synapse-search",
       "reason": "Implements full-text search across indexed spores when search feature is enabled"
     },
     {
       "relation": "follows",
-      "uri": "cmn://cmn.dev/b3.2gGZUjez9iZTN6FsrF7h7Z8kd2QuUFALqafZf8r1Szwt",
+      "uri": "cmn://cmn.dev/b3.sBKYqKv7JFrc7RuTKnuacS9y2XTY3kvVHmyNcajeF2s",
       "id": "strain-synapse-nostr",
       "reason": "Implements Nostr relay and pulse forwarding when nostr feature is enabled"
     },
     {
       "relation": "depends_on",
-      "uri": "cmn://agentfirstkit.com/b3.BdWPfSre93995vEEHwzsefavnYQyG1fwSFCrkfCrDF25",
+      "uri": "cmn://agentfirstkit.com/b3.6yKysjHz4j4eM5kDDKHXZPBwvGYyMu84U6ARtY9bxmfm",
       "id": "agent-first-data",
       "reason": "All API response fields and log events use Agent-First Data suffix conventions"
     },
     {
       "relation": "depends_on",
-      "uri": "cmn://cmn.dev/b3.9UPrph5wpcXTHjuT4nzMUPdBsfe1sG1F9Co8wLhnky4M",
+      "uri": "cmn://cmn.dev/b3.E386tVpmB5nXih2Vy53izTTcUgYzjyg5SRWhjVuyhQ2y",
       "id": "cmn-spec",
       "reason": "Implements the CMN protocol specification — reference Synapse indexer"
     }
-  ],
-  "tree": {
-    "algorithm": "blob_tree_blake3_nfc",
-    "exclude_names": [
-      ".git",
-      ".cmn"
-    ],
-    "follow_rules": [
-      ".gitignore"
-    ]
-  }
+  ]
 }

@@ -1,1280 +1,471 @@
-#![cfg(feature = "ruvector")]
+//! Search over vectors of a fake embedding service.
+#![cfg(all(feature = "ruvector", feature = "redb"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use axum::body::Body;
-use axum::http::Request;
-use serde_json::Value;
+mod support;
+
+use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
-use substrate::BondRelation;
-use synapse::config::{EmbeddingConfig, SearchConfig};
-use synapse::search::{Search, SearchBackend, SearchQuery};
-use tower::ServiceExt;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use substrate::*;
+use support::*;
+use synapse::config::AppConfig;
+use synapse::search::{IndexMismatch, IndexStatistics, SearchEngine};
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
 
-#[tokio::test]
-async fn rebuild_cli_reports_partial_failure_for_503_and_invalid_embeddings() {
-    use synapse::storage::Storage;
-    use wiremock::matchers::body_string_contains;
+const DIMENSIONS: usize = 32;
 
-    for failed_response in [
-        ResponseTemplate::new(503),
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({"embeddings":[["invalid"]]})),
-    ] {
+/// Texts that share words get similar vectors.
+fn vector(text: &str) -> Vec<f32> {
+    let mut vector = vec![0.01; DIMENSIONS];
+    for word in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        let hash = word
+            .bytes()
+            .fold(7usize, |h, b| h.wrapping_mul(31) + usize::from(b));
+        vector[hash % DIMENSIONS] += 1.0;
+    }
+    vector
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot =
+        |a: &[f32], b: &[f32]| -> f64 { a.iter().zip(b).map(|(a, b)| f64::from(a * b)).sum() };
+    dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+}
+
+struct Embed(Arc<AtomicUsize>);
+
+impl Respond for Embed {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let vector = vector(body["input"][0].as_str().unwrap());
+        ResponseTemplate::new(200).set_body_json(if request.url.path() == "/api/embed" {
+            json!({"embeddings": [vector]})
+        } else {
+            assert_eq!(request.headers["authorization"], "Bearer key");
+            json!({"data": [{"embedding": vector}]})
+        })
+    }
+}
+
+struct Embedder {
+    server: MockServer,
+    count: Arc<AtomicUsize>,
+}
+
+impl Embedder {
+    async fn start() -> Self {
         let server = MockServer::start().await;
+        let count = Arc::new(AtomicUsize::new(0));
         Mock::given(method("POST"))
-            .and(path("/api/embed"))
-            .and(body_string_contains("Good"))
-            .respond_with(OllamaEmbedResponder { dimensions: DIMS })
+            .respond_with(Embed(count.clone()))
+            .with_priority(9)
             .mount(&server)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/embed"))
-            .and(body_string_contains("Bad"))
-            .respond_with(failed_response)
-            .mount(&server)
-            .await;
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("data.redb");
-        let storage = synapse::storage::RedbStorage::open(&database).unwrap();
-        storage
-            .save_mycelium("rebuild.test", b"{}", "key", "hash")
-            .await
-            .unwrap();
-        for (hash, name) in [("b3.good", "Good"), ("b3.bad", "Bad")] {
-            let payload = make_spore_json(name, "CLI rebuild fixture", "rebuild.test", "MIT");
-            storage
-                .save_spore(
-                    hash,
-                    "rebuild.test",
-                    &serde_json::to_vec(&payload).unwrap(),
-                    &[],
-                )
-                .await
-                .unwrap();
-        }
-        drop(storage);
-        let config = serde_json::json!({
-            "debug":false,"log_format":"json",
-            "storage":{"backend":"redb","redb_path":database},
-            "http":{"enabled":true,"address":"127.0.0.1:0"},
-            "search":{"enabled":true,"index_path":directory.path().join("index"),
-                "embedding":{"provider":"ollama","url":server.uri(),"model":"fixture","dimensions":DIMS}}
-        });
-        let config_path = directory.path().join("config.json");
-        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_synapse"))
-            .arg("--rebuild-search")
-            .arg("--config")
-            .arg(&config_path)
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        let events: Vec<Value> = String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .chain(String::from_utf8(output.stderr).unwrap().lines())
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        assert!(events.iter().any(|event| event.pointer("/error/code")
-            == Some(&serde_json::json!("search_rebuild_failed"))));
-        let statistics = events
-            .iter()
-            .find(|event| {
-                event.pointer("/log/message") == Some(&serde_json::json!("Search rebuild complete"))
-            })
-            .unwrap();
-        assert_eq!(
-            statistics.pointer("/log/indexed_count"),
-            Some(&serde_json::json!(1))
-        );
-        assert_eq!(
-            statistics.pointer("/log/failed_count"),
-            Some(&serde_json::json!(1))
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fake embedding responder — deterministic vectors from input text
-// ---------------------------------------------------------------------------
-
-/// Generate a deterministic unit-norm embedding from text.
-/// Texts with overlapping words will have higher cosine similarity.
-fn fake_embed(text: &str, dims: usize) -> Vec<f32> {
-    let bytes = text.as_bytes();
-    let mut vec = vec![0.0f32; dims];
-    for (i, &b) in bytes.iter().enumerate() {
-        vec[i % dims] += b as f32;
-    }
-    let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for v in &mut vec {
-            *v /= norm;
-        }
-    }
-    vec
-}
-
-/// Wiremock responder that mimics Ollama's POST /api/embed endpoint.
-struct OllamaEmbedResponder {
-    dimensions: usize,
-}
-
-impl wiremock::Respond for OllamaEmbedResponder {
-    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
-        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
-        let inputs = body["input"].as_array().cloned().unwrap_or_default();
-        let embeddings: Vec<Vec<f32>> = inputs
-            .iter()
-            .map(|input| {
-                let text = input.as_str().unwrap_or("");
-                fake_embed(text, self.dimensions)
-            })
-            .collect();
-
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "embeddings": embeddings,
-        }))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Test data helpers
-// ---------------------------------------------------------------------------
-
-const DIMS: usize = 32;
-
-fn make_spore_json(name: &str, description: &str, domain: &str, license: &str) -> Value {
-    make_spore_json_with_refs(name, description, domain, license, vec![])
-}
-
-fn make_spore_json_with_refs(
-    name: &str,
-    description: &str,
-    domain: &str,
-    license: &str,
-    bonds: Vec<Value>,
-) -> Value {
-    serde_json::json!({
-        "$schema": "https://cmn.dev/schemas/v1/spore.json",
-        "capsule": {
-            "uri": format!("cmn://{}/b3.{}", domain, name),
-            "core": {
-                "name": name,
-                "description": description,
-                "domain": domain,
-                "license": license,
-                "synopsis": description,
-                "intent": ["testing"],
-                "bonds": bonds,
-                "tree": { "algorithm": "blob_tree_blake3_nfc" }
-            },
-            "core_signature": "ed25519.test",
-            "dist": [{"type": "archive", "filename": "test.tar.zst"}]
-        },
-        "capsule_signature": "ed25519.test"
-    })
-}
-
-async fn create_search_engine(mock_url: &str) -> synapse::search::RuvectorSearch {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let config = SearchConfig {
-        enabled: true,
-        index_path: temp_dir
-            .path()
-            .join("search-idx")
-            .to_string_lossy()
-            .to_string(),
-        graph: Default::default(),
-        embedding: EmbeddingConfig {
-            provider: "ollama".to_string(),
-            url: mock_url.to_string(),
-            model: "test-embed".to_string(),
-            api_key_secret: None,
-            dimensions: DIMS,
-        },
-    };
-    synapse::search::RuvectorSearch::new(&config).unwrap()
-}
-
-/// Five sample spores spanning two domains and two licenses.
-fn sample_spores() -> Vec<(
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-)> {
-    // (hash, name, description, domain, license)
-    vec![
-        (
-            "b3.aaa",
-            "reqwest-lite",
-            "Lightweight HTTP client for Rust with async support",
-            "cmn.dev",
-            "MIT",
-        ),
-        (
-            "b3.bbb",
-            "tokio-retry",
-            "Retry middleware for Tokio async tasks with backoff",
-            "cmn.dev",
-            "Apache-2.0",
-        ),
-        (
-            "b3.ccc",
-            "serde-csv",
-            "Fast CSV serializer and deserializer using serde",
-            "tools.rs",
-            "MIT",
-        ),
-        (
-            "b3.ddd",
-            "axum-guard",
-            "Authorization guard middleware for Axum HTTP server",
-            "tools.rs",
-            "Apache-2.0",
-        ),
-        (
-            "b3.eee",
-            "hyper-client",
-            "Low-level HTTP client built on Hyper with connection pooling",
-            "cmn.dev",
-            "MIT",
-        ),
-    ]
-}
-
-// ---------------------------------------------------------------------------
-// Tests — search engine layer
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_index_and_search_returns_results() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    // Index all sample spores
-    for (hash, name, desc, domain, license) in sample_spores() {
-        let json = make_spore_json(name, desc, domain, license);
-        engine.index_spore(domain, hash, &json).await.unwrap();
+        Self { server, count }
     }
 
-    // Search for "HTTP client" — should return results
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "HTTP client".to_string(),
-            domain: None,
-            license: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 10,
+    fn config(&self, directory: &Path, change: impl FnOnce(&mut Value)) -> Arc<AppConfig> {
+        config(|value| {
+            value["search"] = json!({
+                "enabled": true,
+                "index_path": directory.join("index"),
+                "embedding": {
+                    "provider": "ollama",
+                    "base_url": self.server.uri(),
+                    "model": "fake",
+                    "dimensions": DIMENSIONS,
+                    "timeout_ms": 300,
+                },
+            });
+            change(value);
         })
+    }
+}
+
+fn engine(node: &Node) -> &SearchEngine {
+    node.state.search.as_ref().unwrap()
+}
+
+/// Names of the results, or the refusal.
+async fn names(node: &Node, query: &str) -> Vec<String> {
+    let result = node
+        .result(&format!("/synapse/search?q={query}"))
         .await
         .unwrap();
+    let spores = result["spores"].as_array().unwrap();
+    let names = spores
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_owned());
+    names.collect()
+}
 
-    assert!(!results.is_empty(), "Search should return results");
-    assert!(results.len() <= 5, "Should not exceed indexed count");
+async fn sorted(node: &Node, query: &str) -> Vec<String> {
+    let mut names = names(node, query).await;
+    names.sort();
+    names
+}
 
-    // Every result should have non-empty fields
-    for r in &results {
-        assert!(!r.uri.is_empty());
-        assert!(!r.domain.is_empty());
-        assert!(!r.name.is_empty());
+fn statistics(indexed: usize, removed: usize, failed: usize) -> IndexStatistics {
+    IndexStatistics {
+        indexed_count: indexed,
+        removed_count: removed,
+        failed_count: failed,
     }
 }
 
 #[tokio::test]
-async fn test_search_domain_filter() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    for (hash, name, desc, domain, license) in sample_spores() {
-        let json = make_spore_json(name, desc, domain, license);
-        engine.index_spore(domain, hash, &json).await.unwrap();
+async fn results_are_ordered_filtered_and_paged() {
+    let (database, directory) = (Database::redb(), tempfile::tempdir().unwrap());
+    let (net, embedder) = (Net::start().await, Embedder::start().await);
+    let (mut alice, mut bob) = (Author::new(ALICE), Author::new(BOB));
+    let strain = alice.spore("Strain", 1000);
+    let client = alice.bonded("Http Client", &[("follows", &strain)]);
+    let server = alice.bonded(
+        "Http Server",
+        &[("follows", &strain), ("spawned_from", &client)],
+    );
+    let mut parser = bob.core("Csv Parser", 5000);
+    parser.license = Some("Apache-2.0".into());
+    let parser = bob.seal(&parser);
+    let taste = bob.taste(client.uri(), TasteVerdict::Sweet, now());
+    alice.publish(&net, &[&strain, &client, &server], &[]);
+    bob.publish(&net, &[&parser], &[&taste]);
+    let config = embedder.config(directory.path(), |_| ());
+    let node = Node::with(&net, database.open().await, config).await;
+    for author in [&alice, &bob] {
+        node.pipeline.sync_domain(&author.domain).await.unwrap();
     }
+    assert!(names(&node, "client").await.is_empty(), "indexed later");
+    let indexed = engine(&node).index_pending().await.unwrap();
+    assert_eq!(indexed, statistics(4, 0, 0));
 
-    // Filter by domain "tools.rs"
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "middleware".to_string(),
-            domain: Some("tools.rs".to_string()),
-            license: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 10,
-        })
+    let query = "http+client+http+client+for+tests";
+    let result = node
+        .result(&format!("/synapse/search?q={query}"))
         .await
         .unwrap();
-
-    for r in &results {
-        assert_eq!(
-            r.domain, "tools.rs",
-            "Domain filter should restrict results"
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_search_license_filter() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    for (hash, name, desc, domain, license) in sample_spores() {
-        let json = make_spore_json(name, desc, domain, license);
-        engine.index_spore(domain, hash, &json).await.unwrap();
-    }
-
-    // Filter by license "Apache-2.0"
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "async".to_string(),
-            license: Some("Apache-2.0".to_string()),
-            domain: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 10,
-        })
-        .await
-        .unwrap();
-
-    for r in &results {
-        // Verify by checking the original data
-        let hash = r.uri.rsplit('/').next().unwrap_or("");
-        let spore = sample_spores()
-            .into_iter()
-            .find(|(h, ..)| *h == hash)
-            .unwrap();
-        assert_eq!(
-            spore.4, "Apache-2.0",
-            "License filter should restrict results"
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_search_combined_filters() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    for (hash, name, desc, domain, license) in sample_spores() {
-        let json = make_spore_json(name, desc, domain, license);
-        engine.index_spore(domain, hash, &json).await.unwrap();
-    }
-
-    // Filter: domain=cmn.dev AND license=MIT
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "client".to_string(),
-            domain: Some("cmn.dev".to_string()),
-            license: Some("MIT".to_string()),
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 10,
-        })
-        .await
-        .unwrap();
-
-    // cmn.dev + MIT = reqwest-lite and hyper-client
-    for r in &results {
-        assert_eq!(r.domain, "cmn.dev");
-        let hash = r.uri.rsplit('/').next().unwrap_or("");
-        let spore = sample_spores()
-            .into_iter()
-            .find(|(h, ..)| *h == hash)
-            .unwrap();
-        assert_eq!(spore.4, "MIT");
-    }
-}
-
-#[tokio::test]
-async fn test_search_limit() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    for (hash, name, desc, domain, license) in sample_spores() {
-        let json = make_spore_json(name, desc, domain, license);
-        engine.index_spore(domain, hash, &json).await.unwrap();
-    }
-
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "rust".to_string(),
-            domain: None,
-            license: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 2,
-        })
-        .await
-        .unwrap();
-
-    // Engine over-fetches by 1 for pagination probe; handler trims to exact limit
+    let spores = result["spores"].as_array().unwrap();
+    assert_eq!(spores.len(), 4);
+    assert_eq!(spores[0]["name"], "Http Client");
+    assert_eq!(spores[0]["uri"], json!(client.uri()));
+    assert_eq!(spores[0]["verdicts"]["sweet"], 1);
+    assert!(spores[1].get("verdicts").is_none());
+    let relevance: Vec<f64> = spores
+        .iter()
+        .map(|s| s["relevance"].as_f64().unwrap())
+        .collect();
+    assert!(relevance.is_sorted_by(|a, b| a >= b), "{relevance:?}");
+    assert!(relevance.iter().all(|r| (-1.0..=1.001).contains(r)));
+    let described = "Name: Http Client. Synopsis: Http Client for tests. \
+        Domain: alice.test.onion. License: MIT. Intent: Testing.";
+    let expected = cosine(&vector(&query.replace('+', " ")), &vector(described));
     assert!(
-        results.len() <= 3,
-        "Limit should cap result count (engine returns limit+1)"
+        (relevance[0] - expected).abs() < 1e-3,
+        "{relevance:?} {expected}"
     );
-}
 
-#[tokio::test]
-async fn test_search_empty_index() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    // Search on empty index
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "anything".to_string(),
-            domain: None,
-            license: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 10,
-        })
-        .await
-        .unwrap();
-
-    assert!(results.is_empty(), "Empty index should return no results");
-}
-
-#[tokio::test]
-async fn test_search_scores_are_finite() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    for (hash, name, desc, domain, license) in sample_spores() {
-        let json = make_spore_json(name, desc, domain, license);
-        engine.index_spore(domain, hash, &json).await.unwrap();
-    }
-
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "serde".to_string(),
-            domain: None,
-            license: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 10,
-        })
-        .await
-        .unwrap();
-
-    for r in &results {
-        assert!(r.score.is_finite(), "Score should be a finite number");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests — SearchBackend enum dispatch
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_search_backend_dispatch() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-    let backend = SearchBackend::Ruvector(engine);
-
-    let json = make_spore_json("test-pkg", "A test package", "example.com", "MIT");
-    backend
-        .index_spore("example.com", "b3.test", &json)
-        .await
-        .unwrap();
-
-    let results = backend
-        .search(&SearchQuery {
-            offset: 0,
-            text: "test package".to_string(),
-            domain: None,
-            license: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 5,
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].uri, "cmn://example.com/b3.test");
-    assert_eq!(results[0].domain, "example.com");
-    assert_eq!(results[0].name, "test-pkg");
-}
-
-// ---------------------------------------------------------------------------
-// Tests — HTTP handler via axum router
-// ---------------------------------------------------------------------------
-
-fn test_config() -> Arc<synapse::config::AppConfig> {
-    Arc::new(synapse::config::AppConfig {
-        debug: true,
-        log_format: "plain".to_string(),
-        bonds: vec![],
-        storage: synapse::config::StorageConfig {
-            backend: "redb".to_string(),
-            postgres_url_secret: None,
-            redb_path: Some("test.db".to_string()),
-        },
-        http: Some(synapse::config::HttpConfig {
-            enabled: true,
-            address: "127.0.0.1:0".to_string(),
-        }),
-        https: None,
-        cache: synapse::config::CacheConfig::default(),
-        pulse: synapse::config::PulseConfig::default(),
-        rate_limit: synapse::config::RateLimitConfig::default(),
-        retry: synapse::config::RetryConfig::default(),
-        lineage: synapse::config::LineageConfig::default(),
-        #[cfg(feature = "nostr")]
-        nostr: None,
-        search: None,
-    })
-}
-
-fn create_test_storage() -> synapse::storage::StorageBackend {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let db_path = temp_dir.path().join("test.db");
-    let storage = synapse::RedbStorage::open(db_path).unwrap();
-    synapse::storage::StorageBackend::Redb(storage)
-}
-
-#[tokio::test]
-async fn test_http_search_endpoint() {
-    let config = test_config();
-
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-    let search = Arc::new(SearchBackend::Ruvector(engine));
-
-    // Index some spores via the search engine directly
-    for (hash, name, desc, domain, license) in sample_spores() {
-        let json = make_spore_json(name, desc, domain, license);
-        search.index_spore(domain, hash, &json).await.unwrap();
-    }
-
-    let storage = create_test_storage();
-    let cmn_cache = Arc::new(synapse::cmn_cache::CmnCache::new(
-        300,
-        256 * 1024,
-        reqwest::Client::new(),
-    ));
-    let cache_config = synapse::config::CacheConfig::default();
-    let crawler = synapse::crawler::Crawler::new(
-        storage.clone(),
-        cmn_cache.clone(),
-        reqwest::Client::new(),
-        &cache_config,
-        &config.pulse,
-        Some(search.clone()),
-        None,
+    assert_eq!(
+        sorted(&node, "x&domain=bob.test.onion").await,
+        ["Csv Parser"]
     );
-    synapse::handlers::response::set_storage_backend("redb");
-    let state = Arc::new(synapse::AppState {
-        config: config.clone(),
-        storage,
-        crawler,
-        cmn_cache,
-        rate_state: std::sync::atomic::AtomicU64::new(0),
-        #[cfg(feature = "nostr")]
-        nostr_relay: None,
-        search: Some(search),
-        graph: None,
-    });
+    assert_eq!(sorted(&node, "x&license=Apache-2.0").await, ["Csv Parser"]);
+    assert!(
+        names(&node, "x&license=Apache-2.0&domain=alice.test.onion")
+            .await
+            .is_empty()
+    );
+    let both = ["Http Client", "Http Server"];
+    let strain_hash = hash(&strain);
+    assert_eq!(
+        sorted(&node, &format!("x&strain={strain_hash}")).await,
+        both
+    );
+    assert_eq!(
+        sorted(&node, &format!("x&strain={}", strain.uri())).await,
+        both
+    );
+    // Bonds are compared by hash, not by the host that the URI names.
+    let elsewhere = strain.uri().at(bob.domain.clone());
+    assert_eq!(
+        sorted(&node, &format!("x&bond=follows:{elsewhere}")).await,
+        both
+    );
+    let two = format!(
+        "x&bond=follows:{}&bond=spawned_from:{}",
+        strain.uri(),
+        client.uri()
+    );
+    assert_eq!(sorted(&node, &two).await, ["Http Server"]);
+    let other = format!("x&bond=spawned_from:{}", strain.uri());
+    assert!(names(&node, &other).await.is_empty());
+    let range = "x&updated_after_epoch_ms=1000&updated_before_epoch_ms=5000";
+    assert_eq!(sorted(&node, range).await, ["Csv Parser", "Strain"]);
 
-    let app = synapse::create_router(state);
-
-    // GET /synapse/search?q=HTTP+client&limit=3
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/synapse/search?q=HTTP+client&limit=3")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), 200);
-
-    let body = axum::body::to_bytes(response.into_body(), 10000)
-        .await
-        .unwrap();
-    let json: Value = serde_json::from_slice(&body).unwrap();
-
-    assert_eq!(json["kind"], "result");
-    assert_eq!(json["result"]["query"]["text"], "HTTP client");
-    assert_eq!(json["result"]["query"]["limit"], 3);
-
-    let results = json["result"]["spores"].as_array().unwrap();
-    assert!(!results.is_empty());
-    assert!(results.len() <= 3);
-
-    // Each result should have expected fields
-    for r in results {
-        assert!(r["uri"].is_string());
-        assert!(r["domain"].is_string());
-        assert!(r["name"].is_string());
-        assert!(r["relevance"].is_number());
+    let mut paged = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let url = format!("/synapse/search?q={query}&limit=1{cursor}");
+        let result = node.result(&url).await.unwrap();
+        paged.push(result["spores"][0]["name"].as_str().unwrap().to_owned());
+        let Some(next) = result["cursor"].as_str() else {
+            break;
+        };
+        cursor = format!("&cursor={next}");
     }
+    assert_eq!(paged, names(&node, query).await);
 
-    let request_count = mock_server.received_requests().await.unwrap().len();
-    use base64::Engine;
-    let offset = usize::MAX.to_string();
-    for cursor in [
-        offset.clone(),
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(offset.as_bytes()),
+    for (query, code) in [
+        ("", "parameter_missing"),
+        ("x&limit=many", "parameter_invalid"),
+        ("x&strain=nonsense", "parameter_invalid"),
+        ("x&bond=follows", "parameter_invalid"),
+        ("x&cursor=%21", "cursor_invalid"),
+        ("x&unknown=1", "parameter_invalid"),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/synapse/search?q=test&cursor={cursor}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 400);
-        let body = axum::body::to_bytes(response.into_body(), 10000)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["code"], "cursor_invalid");
+        let result = node.result(&format!("/synapse/search?q={query}")).await;
+        assert_eq!(result, Err((400, code.into())), "{query}");
     }
-    assert_eq!(
-        mock_server.received_requests().await.unwrap().len(),
-        request_count,
-    );
 }
 
 #[tokio::test]
-async fn test_http_search_with_filters() {
-    let config = test_config();
+async fn the_client_of_the_library_can_search() {
+    use substrate::client::synapse::{SearchQuery, SynapseClient};
 
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
+    let (database, directory) = (Database::redb(), tempfile::tempdir().unwrap());
+    let (net, embedder) = (Net::start().await, Embedder::start().await);
+    let mut alice = Author::new(ALICE);
+    let base = alice.spore("Base", now());
+    let tool = alice.bonded("Tool", &[("spawned_from", &base)]);
+    alice.publish(&net, &[&base, &tool], &[]);
+    let config = embedder.config(directory.path(), |_| ());
+    let node = Node::with(&net, database.open().await, config).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    engine(&node).index_pending().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = node.router.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = SynapseClient::new(net.client(), &format!("http://{address}"), None);
+    let bonds = [(BondRelation::SpawnedFrom, base.uri().clone())];
+    let found = client
+        .search(&SearchQuery {
+            text: "tool & more",
+            limit: Some(5),
+            domain: Some(&alice.domain),
+            license: Some("MIT"),
+            bonds: &bonds,
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].uri, *tool.uri());
+    server.abort();
+}
 
-    let engine = create_search_engine(&mock_server.uri()).await;
-    let search = Arc::new(SearchBackend::Ruvector(engine));
-
-    for (hash, name, desc, domain, license) in sample_spores() {
-        let json = make_spore_json(name, desc, domain, license);
-        search.index_spore(domain, hash, &json).await.unwrap();
-    }
-
-    let storage = create_test_storage();
-    let cmn_cache = Arc::new(synapse::cmn_cache::CmnCache::new(
-        300,
-        256 * 1024,
-        reqwest::Client::new(),
-    ));
-    let cache_config = synapse::config::CacheConfig::default();
-    let crawler = synapse::crawler::Crawler::new(
-        storage.clone(),
-        cmn_cache.clone(),
-        reqwest::Client::new(),
-        &cache_config,
-        &config.pulse,
-        Some(search.clone()),
-        None,
-    );
-    synapse::handlers::response::set_storage_backend("redb");
-    let state = Arc::new(synapse::AppState {
-        config: config.clone(),
-        storage,
-        crawler,
-        cmn_cache,
-        rate_state: std::sync::atomic::AtomicU64::new(0),
-        #[cfg(feature = "nostr")]
-        nostr_relay: None,
-        search: Some(search),
-        graph: None,
+#[tokio::test]
+async fn a_spore_stays_while_any_domain_lists_it() {
+    let (database, directory) = (Database::redb(), tempfile::tempdir().unwrap());
+    let (net, embedder) = (Net::start().await, Embedder::start().await);
+    let (mut alice, mut bob) = (Author::new(ALICE), Author::new(BOB));
+    let tool = alice.spore("Tool", now());
+    let copy = tool
+        .rehost(bob.domain.clone(), &hosting(), &bob.signer)
+        .unwrap();
+    alice.publish(&net, &[&tool], &[]);
+    bob.publish(&net, &[&copy], &[]);
+    let config = embedder.config(directory.path(), |value| {
+        value["cache"] = json!({"cmn_ttl_s": 0});
     });
-
-    let app = synapse::create_router(state);
-
-    // Search with domain filter
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/synapse/search?q=async&domain=cmn.dev")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), 200);
-
-    let body = axum::body::to_bytes(response.into_body(), 10000)
-        .await
-        .unwrap();
-    let json: Value = serde_json::from_slice(&body).unwrap();
-
-    assert_eq!(json["kind"], "result");
-    assert_eq!(json["result"]["query"]["domain"], "cmn.dev");
-
-    let results = json["result"]["spores"].as_array().unwrap();
-    for r in results {
-        assert_eq!(r["domain"], "cmn.dev");
-    }
-}
-
-#[tokio::test]
-async fn test_http_search_unavailable_without_engine() {
-    let config = test_config();
-
-    let storage = create_test_storage();
-    let cmn_cache = Arc::new(synapse::cmn_cache::CmnCache::new(
-        300,
-        256 * 1024,
-        reqwest::Client::new(),
-    ));
-    let cache_config = synapse::config::CacheConfig::default();
-    let crawler = synapse::crawler::Crawler::new(
-        storage.clone(),
-        cmn_cache.clone(),
-        reqwest::Client::new(),
-        &cache_config,
-        &config.pulse,
-        None,
-        None,
-    );
-    let state = Arc::new(synapse::AppState {
-        config,
-        storage,
-        crawler,
-        cmn_cache,
-        rate_state: std::sync::atomic::AtomicU64::new(0),
-        #[cfg(feature = "nostr")]
-        nostr_relay: None,
-        search: None,
-        graph: None,
-    });
-
-    let app = synapse::create_router(state);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/synapse/search?q=test")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    // When search is None, the route isn't registered, so 404
-    // (the route is only added when state.search.is_some())
-    assert_eq!(response.status(), 404);
-}
-
-// ---------------------------------------------------------------------------
-// Tests — OpenAI embedding provider
-// ---------------------------------------------------------------------------
-
-/// Wiremock responder that mimics OpenAI's POST /v1/embeddings endpoint.
-struct OpenAIEmbedResponder {
-    dimensions: usize,
-}
-
-impl wiremock::Respond for OpenAIEmbedResponder {
-    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
-        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
-        let inputs = body["input"].as_array().cloned().unwrap_or_default();
-        let data: Vec<Value> = inputs
-            .iter()
-            .enumerate()
-            .map(|(i, input)| {
-                let text = input.as_str().unwrap_or("");
-                let embedding = fake_embed(text, self.dimensions);
-                serde_json::json!({
-                    "index": i,
-                    "embedding": embedding,
-                    "object": "embedding",
-                })
-            })
-            .collect();
-
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "data": data,
-            "model": "text-embedding-test",
-            "usage": { "prompt_tokens": 10, "total_tokens": 10 },
-        }))
-    }
-}
-
-#[tokio::test]
-async fn test_openai_embedding_provider() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/embeddings"))
-        .respond_with(OpenAIEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let config = SearchConfig {
-        enabled: true,
-        index_path: temp_dir
-            .path()
-            .join("search-idx")
-            .to_string_lossy()
-            .to_string(),
-        graph: Default::default(),
-        embedding: EmbeddingConfig {
-            provider: "openai".to_string(),
-            url: mock_server.uri(),
-            model: "text-embedding-test".to_string(),
-            api_key_secret: Some("sk-test-key".to_string()),
-            dimensions: DIMS,
-        },
+    let node = Node::with(&net, database.open().await, config).await;
+    let update = async |author: &Author| {
+        node.pipeline.sync_domain(&author.domain).await.unwrap();
+        engine(&node).index_pending().await.unwrap()
     };
+    assert_eq!(update(&alice).await, statistics(1, 0, 0));
+    assert_eq!(update(&bob).await, statistics(1, 0, 0));
+    assert_eq!(names(&node, "x&domain=bob.test.onion").await, ["Tool"]);
+    let requests = embedder.count.load(Ordering::Relaxed);
 
-    let engine = synapse::search::RuvectorSearch::new(&config).unwrap();
-
-    let json = make_spore_json("openai-test", "Testing OpenAI embeddings", "api.dev", "MIT");
-    engine
-        .index_spore("api.dev", "b3.openai", &json)
-        .await
-        .unwrap();
-
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "OpenAI embeddings".to_string(),
-            domain: None,
-            license: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 5,
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].uri, "cmn://api.dev/b3.openai");
-    assert_eq!(results[0].name, "openai-test");
-}
-
-// ---------------------------------------------------------------------------
-// Tests — bond filter
-// ---------------------------------------------------------------------------
-
-use synapse::search::BondFilter;
-
-#[tokio::test]
-async fn test_search_bond_filter() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    let parent_uri = "cmn://original.dev/b3.parent";
-
-    // Spore WITH spawned_from reference
-    let json_with_ref = make_spore_json_with_refs(
-        "forked-lib",
-        "A forked HTTP library with extras",
-        "fork.dev",
-        "MIT",
-        vec![serde_json::json!({
-            "uri": parent_uri,
-            "relation": "spawned_from"
-        })],
-    );
-    engine
-        .index_spore("fork.dev", "b3.forked", &json_with_ref)
-        .await
-        .unwrap();
-
-    // Spore WITHOUT reference
-    let json_no_ref = make_spore_json("plain-lib", "A plain HTTP library", "plain.dev", "MIT");
-    engine
-        .index_spore("plain.dev", "b3.plain", &json_no_ref)
-        .await
-        .unwrap();
-
-    // Search WITHOUT bond filter — both should appear
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "HTTP library".to_string(),
-            domain: None,
-            license: None,
-            bonds: vec![],
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            limit: 10,
-        })
-        .await
-        .unwrap();
+    alice.publish(&net, &[], &[]);
+    assert_eq!(update(&alice).await, statistics(1, 0, 0));
     assert_eq!(
-        results.len(),
-        2,
-        "Both spores should appear without bond filter"
+        embedder.count.load(Ordering::Relaxed),
+        requests,
+        "same text, same vector"
     );
+    assert!(names(&node, "x&domain=alice.test.onion").await.is_empty());
+    assert_eq!(names(&node, "x&domain=bob.test.onion").await, ["Tool"]);
+    bob.publish(&net, &[], &[]);
+    assert_eq!(update(&bob).await, statistics(0, 1, 0));
+    assert!(names(&node, "x").await.is_empty());
+}
 
-    // Search WITH bond filter — only the forked one
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "HTTP library".to_string(),
-            domain: None,
-            license: None,
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            bonds: vec![BondFilter {
-                relation: BondRelation::SpawnedFrom,
-                uri: parent_uri.to_string(),
-            }],
-            limit: 10,
-        })
-        .await
-        .unwrap();
+#[tokio::test]
+async fn a_slow_or_wrong_embedding_service_delays_only_the_index() {
+    let (database, directory) = (Database::redb(), tempfile::tempdir().unwrap());
+    let (net, embedder) = (Net::start().await, Embedder::start().await);
+    let answers = [
+        (
+            "Slow",
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(30)),
+        ),
+        ("Broken", ResponseTemplate::new(503)),
+        (
+            "Short",
+            ResponseTemplate::new(200).set_body_json(json!({"embeddings": [[1.0]]})),
+        ),
+        (
+            "Empty",
+            ResponseTemplate::new(200).set_body_json(json!({"embeddings": []})),
+        ),
+    ];
+    let mut alice = Author::new(ALICE);
+    let mut spores = vec![alice.spore("Good", now())];
+    for (name, answer) in answers {
+        Mock::given(path("/api/embed"))
+            .and(body_string_contains(name))
+            .respond_with(answer)
+            .mount(&embedder.server)
+            .await;
+        spores.push(alice.spore(name, now()));
+    }
+    alice.publish(&net, &spores.iter().collect::<Vec<_>>(), &[]);
+    let config = embedder.config(directory.path(), |_| ());
+    let node = Node::with(&net, database.open().await, config).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    for spore in &spores {
+        let url = format!("/synapse/spore/{}", hash(spore));
+        assert!(node.result(&url).await.is_ok());
+    }
     assert_eq!(
-        results.len(),
-        1,
-        "Only forked spore should match bond filter"
+        engine(&node).index_pending().await.unwrap(),
+        statistics(1, 0, 4)
     );
-    assert_eq!(results[0].domain, "fork.dev");
+    assert_eq!(names(&node, "x").await, ["Good"]);
+    assert_eq!(node.storage.counts().await.unwrap().pending_index, 4);
+    let result = node.result("/synapse/search?q=Slow").await;
+    assert_eq!(result, Err((503, "search_failed".into())));
 }
 
 #[tokio::test]
-async fn test_search_bond_filter_multiple_and() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
+async fn an_index_of_another_model_is_refused_and_can_be_rebuilt() {
+    let (database, directory) = (Database::redb(), tempfile::tempdir().unwrap());
+    let (net, embedder) = (Net::start().await, Embedder::start().await);
+    let mut alice = Author::new(ALICE);
+    let tool = alice.spore("Tool", now());
+    alice.publish(&net, &[&tool], &[]);
+    let config = embedder.config(directory.path(), |_| ());
+    let node = Node::with(&net, database.open().await, config.clone()).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    engine(&node).index_pending().await.unwrap();
+    drop(node);
 
-    let engine = create_search_engine(&mock_server.uri()).await;
+    let storage = database.open().await;
+    let changed = |key: &str, value: Value| {
+        let config = embedder.config(directory.path(), |config| {
+            config["search"]["embedding"][key] = value;
+        });
+        config.search.clone().unwrap()
+    };
+    for other in [
+        changed("model", json!("other")),
+        changed("dimensions", json!(16)),
+    ] {
+        let error = SearchEngine::open(&other, storage.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is::<IndexMismatch>(), "{error:#}");
+    }
+    // The settings that made it still open it, without new vectors.
+    let same = config.search.clone().unwrap();
+    let engine = SearchEngine::open(&same, storage.clone()).await.unwrap();
+    assert_eq!(engine.index_pending().await.unwrap(), statistics(0, 0, 0));
+    drop(engine);
 
-    let parent_uri = "cmn://original.dev/b3.parent";
-    let profile_uri = "cmn://cmn.dev/b3.profile";
-
-    // Spore with BOTH bonds
-    let json_both = make_spore_json_with_refs(
-        "full-lib",
-        "A complete library with lineage and profile",
-        "full.dev",
-        "MIT",
-        vec![
-            serde_json::json!({ "uri": parent_uri, "relation": "spawned_from" }),
-            serde_json::json!({ "uri": profile_uri, "relation": "follows" }),
-        ],
-    );
-    engine
-        .index_spore("full.dev", "b3.full", &json_both)
-        .await
-        .unwrap();
-
-    // Spore with only spawned_from
-    let json_one = make_spore_json_with_refs(
-        "partial-lib",
-        "A library with only lineage",
-        "partial.dev",
-        "MIT",
-        vec![serde_json::json!({ "uri": parent_uri, "relation": "spawned_from" })],
-    );
-    engine
-        .index_spore("partial.dev", "b3.partial", &json_one)
-        .await
-        .unwrap();
-
-    // Filter with both bonds (AND) — only full-lib should match
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "library".to_string(),
-            domain: None,
-            license: None,
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            bonds: vec![
-                BondFilter {
-                    relation: BondRelation::SpawnedFrom,
-                    uri: parent_uri.to_string(),
-                },
-                BondFilter {
-                    relation: BondRelation::Follows,
-                    uri: profile_uri.to_string(),
-                },
-            ],
-            limit: 10,
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        results.len(),
-        1,
-        "Only spore with both bonds should match AND filter"
-    );
-    assert_eq!(results[0].domain, "full.dev");
-}
-
-#[tokio::test]
-async fn test_search_bond_filter_no_match() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    let json = make_spore_json("no-ref-lib", "A library without bonds", "test.dev", "MIT");
-    engine
-        .index_spore("test.dev", "b3.noref", &json)
-        .await
-        .unwrap();
-
-    // Filter with a bond that no spore has
-    let results = engine
-        .search(&SearchQuery {
-            offset: 0,
-            text: "library".to_string(),
-            domain: None,
-            license: None,
-            strain: None,
-            updated_after: None,
-            updated_before: None,
-            bonds: vec![BondFilter {
-                relation: BondRelation::SpawnedFrom,
-                uri: "cmn://nonexistent.dev/b3.xxx".to_string(),
-            }],
-            limit: 10,
-        })
-        .await
-        .unwrap();
-    assert!(
-        results.is_empty(),
-        "No results should match nonexistent bond"
-    );
-}
-
-#[tokio::test]
-async fn test_http_search_with_bond_filter() {
-    let config = test_config();
-
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(OllamaEmbedResponder { dimensions: DIMS })
-        .mount(&mock_server)
-        .await;
-
-    let engine = create_search_engine(&mock_server.uri()).await;
-    let search = Arc::new(SearchBackend::Ruvector(engine));
-
-    let parent_uri = "cmn://original.dev/b3.parent";
-
-    let json_with_ref = make_spore_json_with_refs(
-        "ref-test",
-        "A library for ref filter HTTP test",
-        "ref.dev",
-        "MIT",
-        vec![serde_json::json!({ "uri": parent_uri, "relation": "spawned_from" })],
-    );
-    search
-        .index_spore("ref.dev", "b3.reftest", &json_with_ref)
-        .await
-        .unwrap();
-
-    let json_no_ref = make_spore_json(
-        "noref-test",
-        "Another library without refs",
-        "noref.dev",
-        "MIT",
-    );
-    search
-        .index_spore("noref.dev", "b3.noreftest", &json_no_ref)
-        .await
-        .unwrap();
-
-    let storage = create_test_storage();
-    let cmn_cache = Arc::new(synapse::cmn_cache::CmnCache::new(
-        300,
-        256 * 1024,
-        reqwest::Client::new(),
-    ));
-    let cache_config = synapse::config::CacheConfig::default();
-    let crawler = synapse::crawler::Crawler::new(
-        storage.clone(),
-        cmn_cache.clone(),
-        reqwest::Client::new(),
-        &cache_config,
-        &config.pulse,
-        Some(search.clone()),
-        None,
-    );
-    synapse::handlers::response::set_storage_backend("redb");
-    let state = Arc::new(synapse::AppState {
-        config: config.clone(),
-        storage,
-        crawler,
-        cmn_cache,
-        rate_state: std::sync::atomic::AtomicU64::new(0),
-        #[cfg(feature = "nostr")]
-        nostr_relay: None,
-        search: Some(search),
-        graph: None,
+    let openai = embedder.config(directory.path(), |config| {
+        config["search"]["embedding"]["provider"] = json!("openai");
+        config["search"]["embedding"]["api_key_secret"] = json!("key");
     });
-
-    let app = synapse::create_router(state);
-
-    // URL-encode the bonds parameter value
-    let bond_value = format!("spawned_from:{}", parent_uri);
-    let uri = format!(
-        "/synapse/search?q=library&bonds={}",
-        urlencoding::encode(&bond_value)
-    );
-
-    let response = app
-        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+    let openai = openai.search.clone().unwrap();
+    let rebuilt = SearchEngine::rebuild(&openai, storage.clone())
         .await
         .unwrap();
-
-    assert_eq!(response.status(), 200);
-
-    let body = axum::body::to_bytes(response.into_body(), 10000)
-        .await
-        .unwrap();
-    let json: Value = serde_json::from_slice(&body).unwrap();
-
-    assert_eq!(json["kind"], "result");
-
-    let results = json["result"]["spores"].as_array().unwrap();
-    assert_eq!(
-        results.len(),
-        1,
-        "Only the spore with matching bond should be returned"
-    );
-    assert_eq!(results[0]["domain"], "ref.dev");
-
-    // Verify bonds is echoed in query
-    assert!(
-        json["result"]["query"]["bonds"].is_string(),
-        "bonds should be echoed as string"
-    );
+    assert_eq!(rebuilt, statistics(1, 0, 0));
+    assert!(SearchEngine::open(&openai, storage).await.is_ok());
 }
 
-// ---------------------------------------------------------------------------
-// Tests — embedding error handling
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn the_indexer_works_when_it_is_asked() {
+    let (database, directory) = (Database::redb(), tempfile::tempdir().unwrap());
+    let (net, embedder) = (Net::start().await, Embedder::start().await);
+    let mut alice = Author::new(ALICE);
+    alice.publish(&net, &[&alice.spore("Tool", now())], &[]);
+    let config = embedder.config(directory.path(), |_| ());
+    let node = Node::with(&net, database.open().await, config).await;
+    let (stop, stopped) = tokio::sync::broadcast::channel(1);
+    let search = node.state.search.clone().unwrap();
+    let indexer = tokio::spawn(search.run_indexer(node.pipeline.index_requested(), stopped));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
+        while names(&node, "x").await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    found.await.expect("indexed without waiting for the retry");
+    stop.send(()).unwrap();
+    indexer.await.unwrap();
+}
 
 #[tokio::test]
-async fn test_embedding_api_error() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/embed"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("Internal Server Error"))
-        .mount(&mock_server)
+async fn rebuild_on_the_command_line_reports_what_failed() {
+    let directory = tempfile::tempdir().unwrap();
+    let (net, embedder) = (Net::start().await, Embedder::start().await);
+    Mock::given(path("/api/embed"))
+        .and(body_string_contains("Bad"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&embedder.server)
         .await;
+    let mut alice = Author::new(ALICE);
+    let (good, bad) = (alice.spore("Good", now()), alice.spore("Bad", now()));
+    alice.publish(&net, &[&good, &bad], &[]);
+    let database = directory.path().join("data.redb");
+    let storage = Arc::new(synapse::RedbStorage::open(&database).unwrap());
+    let node = Node::new(&net, storage).await;
+    node.pipeline.sync_domain(&alice.domain).await.unwrap();
+    drop(node);
 
-    let engine = create_search_engine(&mock_server.uri()).await;
-
-    let json = make_spore_json("fail-test", "Should fail", "test.dev", "MIT");
-    let result = engine.index_spore("test.dev", "b3.fail", &json).await;
-
-    assert!(result.is_err(), "Should propagate embedding API errors");
-    let err_msg = result.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("500"),
-        "Error should mention HTTP status: {}",
-        err_msg
-    );
+    let config = embedder.config(directory.path(), |value| {
+        value["storage"]["redb_path"] = json!(database);
+        value["log_format"] = json!("json");
+    });
+    let config_path = directory.path().join("config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_synapse"))
+        .args(["--rebuild-search", "--config"])
+        .arg(&config_path)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "logs and errors stay off stdout");
+    let events: Vec<Value> = String::from_utf8(output.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let finished = events
+        .iter()
+        .find(|event| event["log"]["message"] == "Search rebuild finished")
+        .unwrap();
+    assert_eq!(finished["log"]["indexed_count"], 1);
+    assert_eq!(finished["log"]["failed_count"], 1);
+    let last = events.last().unwrap();
+    assert_eq!(last["error"]["code"], "search_rebuild_failed");
 }

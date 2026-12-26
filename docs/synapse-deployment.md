@@ -1,369 +1,233 @@
 # Deploying Synapse
 
-Self-host a Synapse instance to index CMN spores, serve discovery queries, and provide resilience for your network.
+Run a Synapse node to index CMN spores, answer discovery queries, and keep documents available when their domains are not.
 
 ## Prerequisites
 
-- **Rust toolchain** — Install via [rustup](https://rustup.rs/)
-- **A domain** — e.g., `synapse.example.com` with DNS A/AAAA record pointing to your server
-- **Embedding service** (optional) — [Ollama](https://ollama.ai/) or OpenAI API key for semantic search
+- **Rust toolchain**, from [rustup](https://rustup.rs/), to build from source
+- **A domain**, such as `synapse.example.com`, whose DNS records point to your server
+- **PostgreSQL** for production, or nothing for the embedded redb database
+- **An embedding service** for search, such as [Ollama](https://ollama.com/) (optional)
 
-## 1. Build
-
-Clone the synapse spore and build:
+## Build
 
 ```bash
-git clone https://cmn.dev/cmn/repos/synapse.git
-cd synapse
 cargo build --release
 ```
 
-All features (PostgreSQL, redb, Nostr, semantic search) are included by default. To build with only specific features:
+The binary is `target/release/synapse`. It contains all features. To leave some out:
 
 ```bash
 # Embedded storage only, no search or Nostr
 cargo build --release --no-default-features --features redb
 ```
 
-The binary is at `target/release/synapse`.
+## Configure
 
-## 2. Configure
+Synapse reads `config.yml` from the working directory, or the file given with `--config`. The included `config.yml` is an example for development.
 
-Synapse reads `config.yml` from the working directory. Start from the included example:
+Unknown keys are refused, so a misspelled or removed setting stops the start. At the start, the configuration in effect is logged with its defaults and without secrets.
 
-```bash
-cp config.yml my-config.yml
-```
-
-**Minimal config (development):**
+**Behind a reverse proxy (Caddy, nginx):**
 
 ```yaml
-debug: true
-storage:
-  backend: "redb"
-  redb_path: "synapse.db"
-http:
-  enabled: true
-  address: "0.0.0.0:3000"
-https:
-  enabled: false
-```
-
-**Production with reverse proxy (Caddy, nginx):**
-
-```yaml
-debug: false
-log_format: "json"
 storage:
   backend: "postgres"
   postgres_url_secret: "postgres://synapse:password@localhost/synapse"
 http:
-  enabled: true
-  address: "127.0.0.1:3000"   # Only listen on localhost
-https:
-  enabled: false               # Reverse proxy handles TLS
+  address: "127.0.0.1:3000"
 ```
 
-**Production standalone (built-in ACME):**
+The proxy has to pass WebSocket connections for `/synapse/nostr`. Limits per client belong in the proxy; `rate_limit` is one limit for the whole node.
+
+**Without a proxy:**
 
 ```yaml
-debug: false
-log_format: "json"
 storage:
   backend: "redb"
   redb_path: "/var/lib/synapse/synapse.db"
 http:
-  enabled: true
   address: "[::]:80"
 https:
-  enabled: true
   address: "[::]:443"
   domains:
     - "synapse.example.com"
-  acme:
+  certificate:
+    source: "acme"
+    directory: "production"
     contact: "admin@example.com"
-    mode: "production"         # Let's Encrypt production certs
-    renewal_before_days: 30
 ```
 
-See the configuration fields above for all options.
+With `https`, the HTTP server only redirects, and only to names in `https.domains`. Requests for other hosts get status 421.
 
-## 3. Run
+### Certificates
 
-```bash
-# Direct
-./synapse
+| `source` | Settings | |
+|----------|----------|---|
+| `acme` | `directory`, `contact` | Ordered over TLS-ALPN-01, so port 443 has to be reachable. `directory` is `production` or `staging` for Let's Encrypt, or the `https` URL of another ACME directory. |
+| `files` | `cert_path`, `key_path` | PEM files that something else maintains. They are read again every hour. |
+| `self_signed` | `validity_days` | For development; needs `debug: true`. |
 
-# With systemd
-sudo cp synapse /usr/local/bin/
-sudo systemctl enable --now synapse
+An ACME certificate is renewed while the node runs, when a third of its validity is left. Account and certificate are kept in storage and survive a restart.
 
-# With supervisord
+### Settings
+
+| Key | Default | |
+|-----|---------|---|
+| `debug` | `false` | verbose logs, and permission for a self-signed certificate |
+| `log_format` | `json` | `json`, `yaml`, or `plain` |
+| `bonds` | none | bonds of the spore that describes this instance, added to `/health` |
+| `admin_token_secret` | none | bearer token of `/synapse/admin/status`; without it the route answers 503 |
+| `storage.backend` | | `postgres` or `redb` |
+| `storage.postgres_url_secret`, `storage.redb_path` | | where the database is |
+| `http.enabled`, `https.enabled` | `true` | if the section exists |
+| `cache.cmn_ttl_s` | `300` | how long a `cmn.json` is used before it is fetched again |
+| `cache.max_cmn_bytes`, `max_mycelium_bytes`, `max_spore_bytes`, `max_taste_bytes` | 256 KiB, 4 MiB, 1 MiB, 256 KiB | limits of fetched documents |
+| `pulse.max_clock_skew_s` | `300` | how far ahead of the node's clock documents may be dated |
+| `pulse.max_taste_clock_skew_s` | `60` | the same for taste reports |
+| `pulse.max_body_bytes` | `1048576` | size of a pulse |
+| `rate_limit.max_concurrent_requests` | `50` | `0` means no limit |
+| `rate_limit.requests_per_second` | `100` | `0` means no limit |
+| `retry.base_interval_s`, `max_interval_s`, `backoff_multiplier` | `60`, `3600`, `2.0` | time between attempts to synchronize a domain |
+| `lineage.max_depth` | `50` | upper bound of `max_depth` in bond queries |
+| `search.enabled`, `nostr.enabled` | `false` | see below |
+
+## Run
+
+```ini
+# supervisord
 [program:synapse]
 command=/home/ubuntu/synapse/bin/synapse
 directory=/home/ubuntu/synapse/bin
 autostart=true
 autorestart=true
 stderr_logfile=/home/ubuntu/synapse/bin/log/err.log
-stdout_logfile=/home/ubuntu/synapse/bin/log/log.log
 ```
 
-Runtime Agent-First Data log/protocol events are emitted on stdout; keep `stdout_logfile` as your primary operational log sink.
+All logs are Agent-First Data events on stderr. The process ends with exit code 1 when a server or background task fails, so let the supervisor restart it. SIGTERM and SIGINT stop it cleanly.
 
-To bind to ports 80/443 without root:
+To listen on ports 80 and 443 without root:
 
 ```bash
 sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/synapse
 ```
 
-## 4. Verify
+## Verify
 
 ```bash
-# Health check — should return a valid JSON body
-curl http://localhost:3000/synapse/myceliums
+curl http://localhost:3000/health
 
-# Send a test pulse from a publisher
-hypha mycelium pulse --synapse https://synapse.example.com \
-  --file path/to/spore.json
+# Tell the node about a domain, using the cmn.json that the domain serves
+curl --data-binary @cmn.json http://localhost:3000/synapse/pulse
 
-# Verify the spore was indexed
-curl https://synapse.example.com/synapse/spore/<hash>
+# A moment later its spores are here
+curl http://localhost:3000/synapse/spore/<hash>
 ```
 
-## 5. Enable Search (Optional)
-
-Semantic search requires an embedding service. The simplest option is Ollama running locally:
+## Search
 
 ```bash
-# Install and start Ollama
 ollama pull nomic-embed-text
 ```
-
-Add to `config.yml`:
 
 ```yaml
 search:
   enabled: true
-  index_path: "synapse-search"
+  index_path: "/var/lib/synapse/search-index"
   embedding:
-    provider: "ollama"
-    url: "http://localhost:11434"
+    provider: "ollama"      # or openai, for services with that API
+    base_url: "http://localhost:11434"
     model: "nomic-embed-text"
     dimensions: 768
-  graph:
-    enabled: true
-    rebuild_on_startup: true
+    timeout_ms: 10000
 ```
 
-Restart synapse. To rebuild the search index from existing data:
+`api_key_secret` is sent as a bearer token if the service needs one.
+
+On the first start with search, all listed spores are queued and indexed in the background. The index file records its model and dimensions. After a change of either, the node does not start until the index is made again:
 
 ```bash
 synapse --rebuild-search
 ```
 
-The command logs `indexed_count` and `failed_count`. Any storage enumeration,
-read, JSON, or embedding failure produces exit 1 with `search_rebuild_failed`;
-successfully indexed items remain available. Fix the reported service or data
-failure and rerun. Only a complete rebuild exits 0.
+This command embeds all listed spores and ends. Exit code 1 with `search_rebuild_failed` means that some are missing; the running node keeps trying to add them.
 
-## 6. Enable Nostr (Optional)
-
-Nostr relay enables cross-instance synchronization:
+## Nostr
 
 ```yaml
 nostr:
   enabled: true
   relays:
-    - "wss://relay.damus.io"
-    - "wss://nos.lol"
-  key_store: "storage"
-  subscribe: true          # Receive CMN events from other instances
-  forward_pulse: true      # Broadcast HTTP pulses to Nostr network
+    - "wss://synapse.example.net/synapse/nostr"
+  subscribe: true
+  forward_pulse: true
 ```
 
-This activates the `/nostr` WebSocket endpoint and connects to external relays. A secp256k1 identity key is auto-generated on first run.
+`enabled` alone opens the relay of this node at `/synapse/nostr`. `relays` are external relays: with `subscribe` the node takes documents from them, and with `forward_pulse` it publishes to them what it accepts over HTTP. There are no default relays. Other Synapse nodes are suitable, because they verify what they pass on; general relays may drop CMN events or refuse their size.
 
-Incoming events are verified before relay history is updated. A valid duplicate
-or older mycelium receives `OK=true`; a temporarily unavailable domain receives
-`OK=false` with a retry reason and is not cached. Publishers must retry it.
+| Key | Default | |
+|-----|---------|---|
+| `key_store` | `storage` | where the generated identity key is kept: `storage` or `file:<path>` |
+| `max_events` | `10000` | history of the relay, in memory and in storage |
+| `max_ws_message_bytes` | `262144` | size of a WebSocket message |
 
-`nostr.max_events` (default 10,000) must be positive and bounds the database as
-well as memory. Startup trims older oversized history, and runtime evictions
-delete database rows. A storage initialization/read failure prevents startup.
-PostgreSQL retains its newest insertions, with event IDs breaking ties; redb
-trims by event ID order. Each backend is deterministic independently.
+A connection can have 32 subscriptions. A request without `limit` returns up to 256 events, with it up to 1024. A client that reads too slowly is disconnected with code 1013.
 
-Connections allow 32 subscriptions, a 64-message send queue, and 256 historical
-events when REQ omits a limit (maximum 1,024). A slow sender or lost broadcast
-closes the connection; clients must reconnect and resubscribe with an appropriate
-bounded query.
+## How documents get in
 
-For legacy history, stop the service, back up the database, then run this
-explicit one-time operation before restarting:
+| Source | |
+|--------|---|
+| `POST /synapse/pulse` | a domain, or anyone else, sends a signed document |
+| Relay of this node | others publish events to `/synapse/nostr` |
+| External relays | with `nostr.subscribe` |
+| Crawler | fetches what the mycelium of a known domain lists |
+
+A new node is empty. Domains become known when a document of theirs arrives; there is no list of domains to configure. To fill a new node, subscribe to a node that has a history, or send it the `cmn.json` of the domains that you care about. After a pulse with a `cmn.json`, the crawler fetches everything that the domain lists.
+
+Every document is verified with the keys that its domains publish. Neither the sender nor a relay is trusted.
+
+## Update
+
+Read the release notes first. If the schema version of the database has changed, the new release refuses the old database:
+
+- PostgreSQL: create an empty database, or drop and create the schema, and start again.
+- redb: configure another `redb_path`.
+- Remove the search index, or run `synapse --rebuild-search` after the node has collected its documents.
+
+Then send the node the `cmn.json` of your domains again. The Nostr identity and ACME certificate are new as well, unless `key_store` is a file.
+
+## Operate
+
+`GET /synapse/admin/status` shows domains with their serial, the time and error of the last failed synchronization, counts, and queues:
 
 ```bash
-synapse --prune-nostr --config config.yml
+curl -H "Authorization: Bearer $TOKEN" http://localhost:3000/synapse/admin/status
 ```
 
-It retains only events whose exact content exists in the current CMN tables,
-including the matching host capsule for spores. It removes unverified history
-and legitimate relay-only events that are no longer represented there. No
-network verification or automatic cleanup runs on subsequent startups.
+| Watch | |
+|-------|---|
+| `result.queues.search_index` | grows when the embedding service is away |
+| `result.domains[].sync_failures` | the domain does not answer |
+| `trace.duration_ms` in the access log | slow requests |
+| `Certificate order failed` in the log | port 443 is not reachable for the certificate authority |
 
-## 7. Data Sources & Bootstrapping
-
-A Synapse instance receives data through four channels:
-
-| Source | Mechanism | Data Flow |
-|--------|-----------|-----------|
-| **HTTP Pulse** | `POST /synapse/pulse` | Domains push signed manifests directly to your instance |
-| **Nostr Subscription** | Subscribe to external relays | Pull historical events on connect, then stream new events in real-time |
-| **Nostr Relay** | `/nostr` WebSocket endpoint | Other instances or clients push CMN events to your relay |
-| **Crawler** | Background retry loop (60s interval) | Re-fetches `cmn.json → mycelium → spores` from known domains that previously failed |
-
-### Bootstrapping a New Instance
-
-A fresh Synapse starts with an empty index. Enable Nostr subscription to pull historical data and listen for new events from the network:
-
-```yaml
-nostr:
-  enabled: true
-  relays:
-    # Public Nostr relays — CMN events are stored here by other instances
-    - "wss://relay.damus.io"
-    - "wss://nos.lol"
-    # Other Synapse instances also expose /nostr as a relay endpoint
-    # - "wss://synapse.cmn.dev/nostr"
-  key_store: "storage"
-  subscribe: true          # Pull historical + real-time events
-  forward_pulse: true      # Broadcast your pulses to the network
-```
-
-On startup, the Nostr subscription connects to each relay, sends a `REQ` for all CMN events (kind 30078, tagged `cmn-spore` or `cmn-mycelium`), receives all stored events, then continues listening for new ones. Each event is verified (CMN signature via cmn.json public key) before being indexed.
-
-**Relay sources** (use any combination):
-
-| Relay Type | Example | Notes |
-|------------|---------|-------|
-| Public Nostr relays | `wss://relay.damus.io` | CMN events forwarded here by instances with `forward_pulse: true` |
-| Another Synapse's `/nostr` | `wss://synapse.example.com/nostr` | Every Synapse with Nostr enabled exposes a NIP-01 relay |
-
-Public Nostr relays are the most resilient option — they operate independently of any CMN infrastructure. As long as at least one Synapse instance has been forwarding pulses to these relays, historical data is available for bootstrapping.
-
-### How Domains Enter the Index
-
-Domains become known to your instance through:
-
-1. **Pulse** — A domain sends `hypha mycelium pulse --synapse https://your-instance/` after releasing
-2. **Nostr** — Events from subscribed relays contain domain information, which is verified and indexed
-3. **Crawler retry** — Network errors, timeouts, and 5xx responses enter persisted retry state. The background loop checks every 60 seconds with backoff; 404, invalid signatures, and mismatched content hashes are logged and skipped. Unchanged or older remote manifests still complete missing spores in the last verified local inventory.
-
-There is no seed list or manual domain configuration — all domains are discovered dynamically through pulses and Nostr events.
-
-### Cross-Instance Synchronization
-
-When `forward_pulse: true`, every HTTP pulse received by your instance is also published to your configured Nostr relays. When `subscribe: true`, your instance listens for CMN events on those same relays. Public Nostr relays act as the shared transport layer between instances:
-
-```
-Instance A                 Public Relays              Instance B
-    │                          │                          │
-    │  forward_pulse ────────→ │                          │
-    │                          │ ────────→ subscribe      │
-    │                          │                          │
-    │      subscribe ←──────── │                          │
-    │                          │ ←──────── forward_pulse  │
-```
-
-Instances can also subscribe directly to each other's `/nostr` WebSocket endpoints for lower latency, but public relays provide resilience — if any instance goes offline, the data remains available on the relay network.
-
-Each instance independently verifies all data via CMN signatures and cmn.json public keys — no trust is placed in the relay or the sending instance.
-
-## Storage Backends
-
-| Backend | Use Case | Config |
-|---------|----------|--------|
-| **redb** | Development, single-node, low traffic | `backend: "redb"` — zero-config, single-file |
-| **PostgreSQL** | Production, high traffic, multiple queries | `backend: "postgres"` — requires PostgreSQL 14+ |
-
-Both backends are compiled in by default. See [Synapse Storage](/tools/synapse/synapse-storage/) for schema details.
-
-## Updating
-
-Pull the latest source and rebuild:
+### Backup
 
 ```bash
-cd cmn-tools
-git pull
-cargo build --release --package synapse
-# Replace binary and restart
-cp target/release/synapse /usr/local/bin/synapse
-sudo systemctl restart synapse
+pg_dump --format=custom synapse > synapse.dump
+pg_restore --dbname=synapse synapse.dump
 ```
 
-## Operations
-
-### Monitoring
-
-The `/health` endpoint returns service status and component versions:
-
-```bash
-curl -s http://localhost:3000/health | jq .
-```
-
-Key metrics to monitor:
-
-| Metric | Source | Alert Threshold |
-|--------|--------|-----------------|
-| Indexed spore count | `GET /synapse/myceliums` | Sudden drop |
-| Pulse processing latency | Structured logs (`duration_ms`) | > 5s |
-| Storage size | PostgreSQL: `pg_database_size()` / Redb: file size | Disk > 80% |
-| Certificate expiry | HTTPS config `renewal_before_days` | < 7 days |
-| Failed domain retries | Structured logs (`retry_count`) | Stale > 24h |
-
-Synapse emits structured JSON logs (when `log_format: "json"`) compatible with ELK, Loki, or CloudWatch. Filter by `"level":"ERROR"` for actionable alerts.
-
-### Backup & Restore
-
-**PostgreSQL:**
-
-```bash
-# Backup
-pg_dump --format=custom synapse > synapse-backup.dump
-
-# Restore
-pg_restore --dbname=synapse synapse-backup.dump
-```
-
-**Redb:**
-
-```bash
-# Backup (stop synapse first, or use filesystem snapshot)
-systemctl stop synapse
-cp synapse.db synapse.db.bak
-systemctl start synapse
-```
-
-Nostr events and search indexes are reconstructable from storage data. After restoring a backup, run `synapse --rebuild-search` to regenerate the search index.
-
-### Certificate Renewal
-
-When using built-in ACME (`https.acme.mode: "production"`):
-
-- Certificates auto-renew `renewal_before_days` before expiry (default: 30 days)
-- Renewed certs are stored in the database and persist across restarts
-- Monitor logs for `"certificate renewed"` or `"certificate renewal failed"` messages
-- If renewal fails, check DNS resolution and firewall rules for ACME HTTP-01 challenge (port 80)
-
-When using a reverse proxy (Caddy/nginx), certificate management is handled by the proxy.
+Stop the node before copying a redb file. The search index does not need a backup.
 
 ### Troubleshooting
 
-| Symptom | Likely Cause | Resolution |
-|---------|-------------|------------|
-| Pulse returns 401 | Domain rotated its key; cached key is stale | Wait for cache TTL expiry (`cache.cmn_ttl_s`, default 5 min) |
-| Pulse returns 502 | Domain's cmn.json unreachable | Check DNS/firewall; domain may be temporarily down |
-| Search returns empty | Embedding service down or index stale | Check Ollama/OpenAI connectivity; run `synapse --rebuild-search` |
-| Graph degraded to BFS | Graph init failed on startup | Check logs for "Failed to initialize"; restart with working embedding service |
-| Nostr events not syncing | Relay connection failed | Check relay URLs in config; verify WebSocket connectivity |
-| High memory usage | Too many Nostr events in memory | Lower `nostr.max_events` (default: 10,000) |
-| Slow lineage queries | Deep BFS traversal | Lower `lineage.max_depth` (default: 50) |
+| Symptom | Cause |
+|---------|-------|
+| `config_load_failed` | the message names the key; keys of earlier releases are refused |
+| `storage_init_failed` | the message says whether the database is of another release |
+| `search_index_mismatch` | the embedding settings changed; run `--rebuild-search` |
+| Pulse answers 401 | the domain does not publish the key that signed the document |
+| Pulse answers 502 | the `cmn.json` of the domain cannot be fetched, is invalid, or is not yet the one in the pulse |
+| Pulse answers 409 | a later `cmn.json` or mycelium is known |
+| Search answers 503 `search_failed` | the embedding service does not answer |
