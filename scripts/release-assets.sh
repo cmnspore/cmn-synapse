@@ -4,45 +4,72 @@
 
 set -euo pipefail
 
-usage() {
-  echo "usage: release-assets.sh TAG [ASSET ...]" >&2
-}
+_AFDATA_BASH_SOURCE="$("${AFDATA_BIN:-afdata}" shell bash)"
+# shellcheck source=/dev/stdin
+source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
+unset _AFDATA_BASH_SOURCE
 
+# Git Bash on the Windows runner rewrites an argument that starts with `/`, which
+# every JSON Pointer does, before a native program sees it.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    afdata_cli() { MSYS2_ARG_CONV_EXCL='*' "${AFDATA_BIN:-afdata}" "$@"; }
+    ;;
+esac
+
+# fail MESSAGE [--field NAME --text=VALUE ...]
 fail() {
-  echo "release-assets.sh: $1" >&2
-  exit 1
+  afdata_error release_asset_failed "$@"
 }
 
-if [ "$#" -lt 1 ]; then
-  usage
-  exit 2
-fi
-
-TAG="$1"
-shift
+args=""
+afdata_resolve args --spec-file - --spec-format yaml -- "$@" <<'YAML'
+name: release-assets.sh
+about: Verify that the checkout is the release tag, then upload assets without replacing published bytes
+args:
+  - id: tag
+    positional: true
+    required: true
+    nonempty: true
+    value_name: TAG
+    about: Release tag the checkout must be at
+  - id: assets
+    positional: true
+    repeatable: true
+    value_name: ASSET
+    about: File in the checkout root to upload; none only verifies the source
+YAML
+TAG=""
+ASSETS=()
+afdata_arg TAG "$args" tag
+afdata_arg_lines ASSETS "$args" assets
 
 if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?(\+[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
-  fail "invalid release tag"
+  fail "invalid release tag" --field tag --text="$TAG"
 fi
 
 HEAD_COMMIT="$(git rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" || \
   fail "HEAD is not a Git commit"
 TAG_COMMIT="$(git rev-parse --verify "${TAG}^{commit}" 2>/dev/null)" || \
-  fail "release tag does not exist in this checkout: $TAG"
+  fail "release tag does not exist in this checkout" --field tag --text="$TAG"
 if [ "$HEAD_COMMIT" != "$TAG_COMMIT" ]; then
-  fail "checkout HEAD $HEAD_COMMIT does not match $TAG commit $TAG_COMMIT"
+  fail "checkout HEAD does not match the release tag" \
+    --field tag --text="$TAG" \
+    --field head_commit --text="$HEAD_COMMIT" \
+    --field tag_commit --text="$TAG_COMMIT"
 fi
 
 # With no assets this is the early workflow source gate. Keeping source
 # verification and immutable upload in one helper means the upload repeats the
 # check immediately before the only release mutation.
-if [ "$#" -eq 0 ]; then
+if [ "${#ASSETS[@]}" -eq 0 ]; then
+  afdata_result "Release source verified"
   exit 0
 fi
 
 GH_COMMAND="${GH_BIN:-gh}"
 if ! command -v "$GH_COMMAND" >/dev/null 2>&1; then
-  fail "GitHub CLI not found: $GH_COMMAND"
+  fail "GitHub CLI not found" --field command --text="$GH_COMMAND"
 fi
 
 ATTEMPTS="${RELEASE_ASSET_ATTEMPTS:-5}"
@@ -76,7 +103,7 @@ query_asset_records() {
       printf '%s\n' "$output"
       return 0
     fi
-    echo "release asset query attempt $attempt failed" >&2
+    afdata_log warn "Release asset query failed" --field attempt --json="$attempt"
     if [ "$attempt" -lt "$ATTEMPTS" ]; then
       sleep_before_retry "$attempt"
     fi
@@ -118,12 +145,14 @@ discard_incomplete_asset() {
   local name="$1"
   local state="$2"
   local attempt=1
-  echo "release asset $name is in state '$state', not 'uploaded'; discarding it" >&2
+  afdata_log warn "Release asset was never fully uploaded; discarding it" \
+    --field asset --text="$name" --field state --text="$state"
   while [ "$attempt" -le "$ATTEMPTS" ]; do
-    if "$GH_COMMAND" release delete-asset "$TAG" "$name" --yes; then
+    if "$GH_COMMAND" release delete-asset "$TAG" "$name" --yes >&2; then
       return 0
     fi
-    echo "release asset discard attempt $attempt failed: $name" >&2
+    afdata_log warn "Release asset discard failed" \
+      --field asset --text="$name" --field attempt --json="$attempt"
     if [ "$attempt" -lt "$ATTEMPTS" ]; then
       sleep_before_retry "$attempt"
     fi
@@ -137,27 +166,17 @@ download_remote_asset() {
   local destination="$2"
   local attempt=1
   while [ "$attempt" -le "$ATTEMPTS" ]; do
-    if "$GH_COMMAND" release download "$TAG" --pattern "$name" --dir "$destination"; then
+    if "$GH_COMMAND" release download "$TAG" --pattern "$name" --dir "$destination" >&2; then
       [ -f "$destination/$name" ] && return 0
     fi
-    echo "release asset download attempt $attempt failed: $name" >&2
+    afdata_log warn "Release asset download failed" \
+      --field asset --text="$name" --field attempt --json="$attempt"
     if [ "$attempt" -lt "$ATTEMPTS" ]; then
       sleep_before_retry "$attempt"
     fi
     attempt=$((attempt + 1))
   done
   return 1
-}
-
-sha256_file() {
-  local path="$1"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$path" | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$path" | awk '{print $1}'
-  else
-    return 1
-  fi
 }
 
 validate_checksum_asset() {
@@ -169,16 +188,16 @@ validate_checksum_asset() {
     return 0
   fi
   if [ ! -f "$archive_path" ] || [ -L "$archive_path" ]; then
-    fail "checksum has no regular local archive: $(basename "$checksum_path")"
+    fail "checksum has no regular local archive" --field asset --text="$checksum_path"
   fi
   archive_name="$(basename "$archive_path")"
-  digest="$(sha256_file "$archive_path")" || \
-    fail "no SHA-256 implementation is available"
+  digest="$(afdata_cli file hash "$archive_path" --raw)" || exit 1
   expected="$digest  $archive_name"
   actual="$(cat "$checksum_path")"
   lines="$(wc -l < "$checksum_path" | tr -d '[:space:]')"
   if [ "$lines" != 1 ] || [ "$actual" != "$expected" ]; then
-    fail "checksum file does not exactly describe its local archive: $(basename "$checksum_path")"
+    fail "checksum file does not exactly describe its local archive" \
+      --field asset --text="$checksum_path"
   fi
 }
 
@@ -188,25 +207,29 @@ validate_checksum_asset() {
 # directory" to go on. Separators are normalized, each candidate is tried in
 # turn, and `mktemp`'s own default is the last resort.
 make_work_dir() {
-  local root candidate
+  local root candidate=""
   for root in "${RUNNER_TEMP:-}" "${TMPDIR:-}" /tmp; do
     [ -n "$root" ] || continue
     root="${root//\\//}"
     root="${root%/}"
     [ -d "$root" ] || continue
-    if candidate="$(mktemp -d "$root/release-assets.XXXXXX" 2>/dev/null)"; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
+    candidate="$(mktemp -d "$root/release-assets.XXXXXX" 2>/dev/null)" && break
+    candidate=""
   done
-  candidate="$(mktemp -d 2>/dev/null)" || return 1
+  if [ -z "$candidate" ]; then
+    candidate="$(mktemp -d 2>/dev/null)" || return 1
+  fi
+  # A native afdata.exe cannot resolve an MSYS path such as /tmp/x.
+  if command -v cygpath >/dev/null 2>&1; then
+    candidate="$(cygpath -m "$candidate")" || return 1
+  fi
   printf '%s\n' "$candidate"
 }
 
 WORK_DIR="$(make_work_dir)" || fail "could not create release asset staging directory"
 cleanup() {
   if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
-    rm -rf -- "$WORK_DIR"
+    afdata_cli file remove "$WORK_DIR" --under "$(dirname "$WORK_DIR")" >/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -218,16 +241,15 @@ reconcile_uploaded_asset() {
   local asset="$1"
   local name="$2"
   local download_dir="$3"
-  local context="$4"
 
   mkdir -p "$download_dir"
   download_remote_asset "$name" "$download_dir" || \
-    fail "could not download existing release asset$context: $name"
-  if cmp -s "$asset" "$download_dir/$name"; then
-    echo "release asset already matches$context: $name"
+    fail "could not download the existing release asset" --field asset --text="$name"
+  if afdata_test same-bytes "$asset" "$download_dir/$name"; then
+    afdata_log info "Release asset already matches" --field asset --text="$name"
     return 0
   fi
-  fail "release asset already exists with different bytes$context: $name"
+  fail "release asset already exists with different bytes" --field asset --text="$name"
 }
 
 ensure_asset() {
@@ -237,22 +259,23 @@ ensure_asset() {
   local attempt=1 records state
 
   while [ "$attempt" -le "$ATTEMPTS" ]; do
-    records="$(query_asset_records)" || fail "could not inspect release $TAG"
+    records="$(query_asset_records)" || fail "could not inspect the release" --field tag --text="$TAG"
     if state="$(remote_asset_state "$records" "$name")"; then
       if [ "$state" = uploaded ]; then
         reconcile_uploaded_asset "$asset" "$name" \
-          "$WORK_DIR/download-${index}-${attempt}" ""
+          "$WORK_DIR/download-${index}-${attempt}"
         return 0
       fi
       discard_incomplete_asset "$name" "$state" || \
-        fail "could not discard the incomplete release asset: $name"
+        fail "could not discard the incomplete release asset" --field asset --text="$name"
     fi
 
-    if "$GH_COMMAND" release upload "$TAG" "$asset"; then
-      echo "release asset uploaded: $name"
+    if "$GH_COMMAND" release upload "$TAG" "$asset" >&2; then
+      afdata_log info "Release asset uploaded" --field asset --text="$name"
       return 0
     fi
-    echo "release asset upload attempt $attempt failed: $name" >&2
+    afdata_log warn "Release asset upload failed" \
+      --field asset --text="$name" --field attempt --json="$attempt"
     if [ "$attempt" -lt "$ATTEMPTS" ]; then
       sleep_before_retry "$attempt"
     fi
@@ -262,36 +285,43 @@ ensure_asset() {
   # The upload response can be lost after GitHub accepted the bytes. One final
   # read turns that ambiguous transport failure into an idempotent success only
   # when the remote asset is finished and byte-for-byte identical.
-  records="$(query_asset_records)" || fail "could not inspect release $TAG after upload failure"
+  records="$(query_asset_records)" || \
+    fail "could not inspect the release after an upload failure" --field tag --text="$TAG"
   if state="$(remote_asset_state "$records" "$name")"; then
     if [ "$state" = uploaded ]; then
       reconcile_uploaded_asset "$asset" "$name" \
-        "$WORK_DIR/download-${index}-final" " after a lost upload response"
+        "$WORK_DIR/download-${index}-final"
       return 0
     fi
-    fail "release asset $name is stuck in state '$state' after $ATTEMPTS attempts"
+    fail "release asset never finished uploading" --field asset --text="$name" \
+      --field state --text="$state" --field attempt_count --json="$ATTEMPTS"
   fi
-  fail "could not upload release asset after $ATTEMPTS attempts: $name"
+  fail "could not upload the release asset" --field asset --text="$name" \
+    --field attempt_count --json="$ATTEMPTS"
 }
 
 SEEN_NAMES='|'
 ASSET_INDEX=0
-for ASSET in "$@"; do
+for ASSET in ${ASSETS[@]+"${ASSETS[@]}"}; do
   if [ ! -f "$ASSET" ] || [ -L "$ASSET" ]; then
-    fail "asset is not a regular file"
+    fail "asset is not a regular file" --field asset --text="$ASSET"
   fi
   ASSET_NAME="$(basename "$ASSET")"
   if [ "$ASSET" != "$ASSET_NAME" ]; then
-    fail "assets must be files in the checkout root: $ASSET_NAME"
+    fail "assets must be files in the checkout root" --field asset --text="$ASSET"
   fi
   if [[ ! "$ASSET_NAME" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
-    fail "asset name contains unsupported characters"
+    fail "asset name contains unsupported characters" --field asset --text="$ASSET_NAME"
   fi
   case "$SEEN_NAMES" in
-    *"|$ASSET_NAME|"*) fail "duplicate asset argument: $ASSET_NAME" ;;
+    *"|$ASSET_NAME|"*) fail "duplicate asset argument" --field asset --text="$ASSET_NAME" ;;
   esac
   SEEN_NAMES="${SEEN_NAMES}${ASSET_NAME}|"
   validate_checksum_asset "$ASSET"
   ASSET_INDEX=$((ASSET_INDEX + 1))
   ensure_asset "$ASSET" "$ASSET_NAME" "$ASSET_INDEX"
 done
+
+report="$(afdata_cli object --raw --field message --text="Release assets uploaded" \
+  --field tag --text="$TAG" --field asset_count --json="$ASSET_INDEX")"
+afdata_result --json "$report"

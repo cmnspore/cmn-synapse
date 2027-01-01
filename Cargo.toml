@@ -1,6 +1,6 @@
 [package]
 name = "cmn-synapse"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "The reference CMN indexer — ingests signed manifests, indexes spores and myceliums, serves discovery queries, and syncs across instances via Nostr."
 license = "MIT"
@@ -26,10 +26,10 @@ ruvector = ["dep:ruvector-core"]
 
 [dependencies]
 # shared library
-cmn-substrate = { version = "0.6", features = ["client"] }
+cmn-substrate = { version = "0.7", features = ["client"] }
 
 # Agent-First Data tracing
-agent-first-data = "0.46.0"
+agent-first-data = "1.0.1"
 
 # async runtime
 tokio = { version = "1.55", features = ["full"] }
@@ -82,10 +82,10 @@ base64 = "0.23"
 # utils
 anyhow = "1.0"
 async-trait = "0.1"
-jiff = "1.1"
+jiff = "1.2"
 
 [dev-dependencies]
-cmn-substrate = { version = "0.6", features = ["client-synapse"] }
+cmn-substrate = { version = "0.7", features = ["client-synapse"] }
 tempfile = "3.27"
 tokio-tungstenite = "0.30.0"
 wiremock = "0.6"

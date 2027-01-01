@@ -4,7 +4,7 @@
   "id": "cmn-synapse",
   "domain": "cmn.dev",
   "name": "CMN Synapse",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "synopsis": "The reference CMN indexer — ingests signed manifests, indexes spores and myceliums, serves discovery queries, and syncs across instances via Nostr.",
   "intent": [
     "Deliver a federated indexer implementing the Synapse protocol with verifiable ingestion and synchronization: HTTP and HTTPS serving, certificate automation, signed pulse processing, background crawling, relay-based exchange between nodes, and optional semantic search",
@@ -12,16 +12,8 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Break compatibility with every earlier release: databases, configurations, and responses from before are refused or different",
-    "Take every document through one pipeline, whether it comes from a pulse, a Nostr event, or the crawler, and store its text unchanged",
-    "Remember cmn.json and its pin across restarts, and let no pulse of a third party delay the domain itself",
-    "Count only the latest taste report of each domain about a target; an older report never replaces a later one",
-    "Answer bond queries with directed edges, filtered by the relation of each edge",
-    "Index for search in the background, keep a spore while any domain lists it, and refuse an index of another model",
-    "Renew ACME certificates while running, accept other ACME directories and certificate files, and redirect only to configured hosts",
-    "Forward taste reports over Nostr, support several filters per request, and return the newest events first",
-    "Answer every error in the envelope, protect the admin status with a token, and report the running modules in /health",
-    "Refuse unknown configuration keys, and list no public Nostr relays by default"
+    "Support ML-DSA-87 (FIPS 204) post-quantum signatures and Ed25519-to-ML-DSA-87 key rotation via cmn-substrate 0.7.0",
+    "Upgrade agent-first-data to 1.0.1 and refresh dependencies"
   ],
   "bonds": [
     {
@@ -44,13 +36,13 @@
     },
     {
       "relation": "depends_on",
-      "uri": "cmn://agentfirstkit.com/b3.6yKysjHz4j4eM5kDDKHXZPBwvGYyMu84U6ARtY9bxmfm",
+      "uri": "cmn://agentfirstkit.com/b3.HHcMseMJQhmKwAsQpUnKFTFSXwnHmEKS5V6ofD6DiAkQ",
       "id": "agent-first-data",
       "reason": "All API response fields and log events use Agent-First Data suffix conventions"
     },
     {
       "relation": "depends_on",
-      "uri": "cmn://cmn.dev/b3.E386tVpmB5nXih2Vy53izTTcUgYzjyg5SRWhjVuyhQ2y",
+      "uri": "cmn://cmn.dev/b3.CGGjULGUnZcFAQCwrPkToS49vd5SLya5XsYZLqWuaoGn",
       "id": "cmn-spec",
       "reason": "Implements the CMN protocol specification — reference Synapse indexer"
     }

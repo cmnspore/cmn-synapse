@@ -20,7 +20,7 @@ fn parse_event(bytes: &[u8]) -> serde_json::Value {
 }
 
 #[test]
-fn help_is_strict_help_v3_on_stdout() {
+fn help_is_strict_help_v4_on_stdout() {
     let output = synapse(&["--help"]);
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
@@ -40,9 +40,9 @@ fn help_is_strict_help_v3_on_stdout() {
 }
 
 #[test]
-fn structural_error_is_strict_stderr_and_exit_two() {
+fn structural_error_is_strict_stderr_and_exit_one() {
     let output = synapse(&["--definitely-unknown"]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 
     let event = parse_event(&output.stderr);
@@ -74,7 +74,7 @@ fn missing_config_is_domain_error_on_stderr_and_exit_one() {
 #[test]
 fn raw_service_shape_rejects_protocol_output_flags_before_io() {
     let output = synapse(&["--output", "yaml"]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 
     let event = parse_event(&output.stderr);

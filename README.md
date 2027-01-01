@@ -61,10 +61,10 @@ Run `synapse`. It orders the certificate, renews it while it runs, and serves th
 
 The database has to be empty: this release does not read databases of earlier releases. See [Deployment](docs/synapse-deployment.md).
 
-`synapse --help` returns a strict `cli-help-v3` AFDATA event. Use
-`synapse --docs` for the complete generated CLI reference. Structural CLI
-errors use stderr and exit 2; service/domain failures use a strict JSON error
-event on stderr and exit 1.
+`synapse --help` returns a strict `cli-help-v4` AFDATA event. Use
+`synapse --docs` for the complete generated CLI reference. Every
+failure, in the command line or in the service, is a strict JSON error event on
+stderr with exit code 1; `error.code` tells them apart.
 
 HTTP JSON responses are strict AFDATA protocol-v1 result/error envelopes.
 Service and access logs use the configured `log_format` (`json`, `yaml`, or

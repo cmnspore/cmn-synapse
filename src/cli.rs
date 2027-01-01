@@ -113,7 +113,7 @@ pub fn emit_domain_error(code: &str, message: &str, hint: &str) -> ExitCode {
         .build()
     {
         Ok(event) => event,
-        Err(_) => return ExitCode::from(4),
+        Err(_) => return ExitCode::FAILURE,
     };
     let mut emitter = CliEmitter::from_output_to(OutputTo::Stderr, OutputFormat::Json);
     ExitCode::from(emitter.finish(event, 1))

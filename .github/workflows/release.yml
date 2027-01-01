@@ -43,6 +43,33 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Install afdata
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            macOS-ARM64) AFDATA_TARGET=aarch64-apple-darwin.tar.gz EXPECTED=96eed93e6baeb0d25bb8fd697d14c1dc228dbadd470f6b1c52c0c0c4f260b719 ;;
+            macOS-X64) AFDATA_TARGET=x86_64-apple-darwin.tar.gz EXPECTED=ccb8af35b3642fee85efe002cd6f98fef7caf2552f118f19cf9d11a041e4b760 ;;
+            Linux-X64) AFDATA_TARGET=x86_64-unknown-linux-musl.tar.gz EXPECTED=8571e09fbdc966c3d110b7458adffc03012356605a022851242e12d46edacbe5 ;;
+            Linux-ARM64) AFDATA_TARGET=aarch64-unknown-linux-musl.tar.gz EXPECTED=a0d158278e1310a3f90c6cbf463b2bcaa9b7c15f6e3a43311b817189975db1f9 ;;
+            Windows-X64) AFDATA_TARGET=x86_64-pc-windows-msvc.zip EXPECTED=3a0ad36a0880c899886386d2a29c1bbc568225938c684fcf1b4a1f0eda566faa ;;
+          esac
+          PACKAGE="afdata-v1.0.0-$AFDATA_TARGET"
+          DEST="${RUNNER_TEMP//\\//}/afdata"
+          mkdir -p "$DEST"
+          curl -fsSL --retry 5 --retry-all-errors -o "$DEST/$PACKAGE" \
+            "https://github.com/agentfirstkit/agent-first-data/releases/download/v1.0.0/$PACKAGE"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL="$(sha256sum "$DEST/$PACKAGE" | awk '{print $1}')"
+          else
+            ACTUAL="$(shasum -a 256 "$DEST/$PACKAGE" | awk '{print $1}')"
+          fi
+          [ "$ACTUAL" = "$EXPECTED" ] || { echo "afdata archive has the wrong SHA-256: $ACTUAL" >&2; exit 1; }
+          case "$PACKAGE" in
+            *.zip) 7z x -y -o"$DEST" "$DEST/$PACKAGE" >/dev/null; cygpath -w "$DEST" >> "$GITHUB_PATH" ;;
+            *) tar -xzf "$DEST/$PACKAGE" -C "$DEST"; echo "$DEST" >> "$GITHUB_PATH" ;;
+          esac
+
       - name: Verify release source
         shell: bash
         env:
